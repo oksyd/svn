@@ -1,3 +1,14 @@
+## [0.1.18] - 2026-12-25
+
+### 🐛 Bug Fixes
+
+- Remove RFC 2045 linebreaks from base64 SASL responses
+- Correct SASL negotiation
+## [0.1.17] - 2026-11-13
+
+### ⚙️ Miscellaneous Tasks
+
+- Release svn version 0.1.17
 ## [0.1.16] - 2026-10-14
 
 ### 🐛 Bug Fixes
