@@ -10,7 +10,7 @@
 //!
 //! # Quick start
 //!
-//! Add these dependencies to your `Cargo.toml` (Rust 1.100.0 or newer):
+//! Add these dependencies to your `Cargo.toml` (Rust 1.100.1 or newer):
 //!
 //! ```toml
 //! [dependencies]

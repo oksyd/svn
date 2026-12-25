@@ -89,7 +89,6 @@ proptest! {
 
             let mut encoded = Vec::new();
             encode_item(&item, &mut encoded);
-            encoded.push(b'\n');
 
             server.write_all(&encoded).await.unwrap();
             server.flush().await.unwrap();
@@ -106,34 +105,16 @@ fn invert_bytes(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(feature = "cyrus-sasl")]
-fn chunk_sizes(total: usize, max: usize) -> Vec<usize> {
-    if total == 0 {
-        return Vec::new();
-    }
-    if max == 0 {
-        return vec![total];
-    }
-    let mut out = Vec::new();
-    let mut remaining = total;
-    while remaining > 0 {
-        let take = remaining.min(max);
-        out.push(take);
-        remaining -= take;
-    }
-    out
-}
-
-#[cfg(feature = "cyrus-sasl")]
 struct DummySecurityLayer {
-    max: u32,
+    max: usize,
     encode_calls: Arc<Mutex<Vec<usize>>>,
     decode_calls: Arc<Mutex<Vec<usize>>>,
 }
 
 #[cfg(feature = "cyrus-sasl")]
 impl SaslSecurityLayer for DummySecurityLayer {
-    fn max_outbuf(&self) -> u32 {
-        self.max
+    fn max_outbuf(&self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.max).unwrap()
     }
 
     fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
@@ -153,14 +134,9 @@ fn select_mech_prefers_plain_over_anonymous() {
         let (conn, _server) =
             connected_conn(Some("alice".to_string()), Some("secret".to_string())).await;
         let mechs = vec!["ANONYMOUS".to_string(), "PLAIN".to_string()];
-        let (mech, token) = conn.select_mech(&mechs).unwrap();
+        let (mech, token) = conn.select_mechs(&mechs).into_iter().next().unwrap();
         assert_eq!(mech, "PLAIN");
-        let mut expected = Vec::new();
-        expected.push(0);
-        expected.extend_from_slice(b"alice");
-        expected.push(0);
-        expected.extend_from_slice(b"secret");
-        assert_eq!(token.unwrap(), expected);
+        assert_eq!(token.unwrap(), b"\0alice\0secret");
     });
 }
 
@@ -170,7 +146,7 @@ fn select_mech_uses_cram_md5_when_plain_missing() {
         let (conn, _server) =
             connected_conn(Some("alice".to_string()), Some("secret".to_string())).await;
         let mechs = vec!["CRAM-MD5".to_string(), "ANONYMOUS".to_string()];
-        let (mech, token) = conn.select_mech(&mechs).unwrap();
+        let (mech, token) = conn.select_mechs(&mechs).into_iter().next().unwrap();
         assert_eq!(mech, "CRAM-MD5");
         assert!(token.is_none());
     });
@@ -181,7 +157,7 @@ fn select_mech_falls_back_to_anonymous_without_creds() {
     run_async(async {
         let (conn, _server) = connected_conn(None, None).await;
         let mechs = vec!["ANONYMOUS".to_string()];
-        let (mech, token) = conn.select_mech(&mechs).unwrap();
+        let (mech, token) = conn.select_mechs(&mechs).into_iter().next().unwrap();
         assert_eq!(mech, "ANONYMOUS");
         assert_eq!(token.unwrap(), Vec::<u8>::new());
     });
@@ -192,19 +168,18 @@ fn select_mech_prefers_external_when_tunneled() {
     run_async(async {
         let (conn, _server) = connected_conn_tunneled(None, None).await;
         let mechs = vec!["ANONYMOUS".to_string(), "EXTERNAL".to_string()];
-        let (mech, token) = conn.select_mech(&mechs).unwrap();
+        let (mech, token) = conn.select_mechs(&mechs).into_iter().next().unwrap();
         assert_eq!(mech, "EXTERNAL");
         assert_eq!(token.unwrap(), Vec::<u8>::new());
     });
 }
 
 #[test]
-fn select_mech_reports_unavailable_when_no_supported_mechs() {
+fn select_mechs_skips_password_mechanisms_without_credentials() {
     run_async(async {
         let (conn, _server) = connected_conn(None, None).await;
         let mechs = vec!["PLAIN".to_string(), "CRAM-MD5".to_string()];
-        let err = conn.select_mech(&mechs).unwrap_err();
-        assert!(matches!(err, SvnError::AuthUnavailable));
+        assert!(conn.select_mechs(&mechs).is_empty());
     });
 }
 
@@ -214,59 +189,67 @@ fn auth_request_retries_with_next_mechanism_on_failure() {
         let (mut conn, mut server) =
             connected_conn(Some("alice".to_string()), Some("secret".to_string())).await;
 
-        let server_task = tokio::spawn(async move {
-            let auth_request = SvnItem::List(vec![
-                SvnItem::Word("success".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::List(vec![
-                        SvnItem::Word("CRAM-MD5".to_string()),
-                        SvnItem::Word("PLAIN".to_string()),
-                    ]),
-                    SvnItem::String(b"realm".to_vec()),
-                ]),
-            ]);
-            write_item_line(&mut server, &auth_request).await;
-
-            let first_response = read_until_newline(&mut server).await;
-            let expected_first = SvnItem::List(vec![
-                SvnItem::Word("CRAM-MD5".to_string()),
-                SvnItem::List(Vec::new()),
-            ]);
-            let mut expected_first_bytes = Vec::new();
-            encode_item(&expected_first, &mut expected_first_bytes);
-            expected_first_bytes.push(b'\n');
-            assert_eq!(first_response, expected_first_bytes);
-
-            let failure = SvnItem::List(vec![
-                SvnItem::Word("failure".to_string()),
-                SvnItem::List(vec![SvnItem::String(b"bad".to_vec())]),
-            ]);
-            write_item_line(&mut server, &failure).await;
-
-            let second_response = read_until_newline(&mut server).await;
-            let mut token = Vec::new();
-            token.push(0);
-            token.extend_from_slice(b"alice");
-            token.push(0);
-            token.extend_from_slice(b"secret");
-            let expected_second = SvnItem::List(vec![
-                SvnItem::Word("PLAIN".to_string()),
-                SvnItem::List(vec![SvnItem::String(token)]),
-            ]);
-            let mut expected_second_bytes = Vec::new();
-            encode_item(&expected_second, &mut expected_second_bytes);
-            expected_second_bytes.push(b'\n');
-            assert_eq!(second_response, expected_second_bytes);
-
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![SvnItem::Word("success".to_string())]),
+        server
+            .write_all(
+                b"( success ( ( CRAM-MD5 PLAIN ) 5:realm ) ) \
+                  ( failure ( 3:bad ) ) ( success ( 0: ) ) ",
             )
-            .await;
-        });
-
+            .await
+            .unwrap();
         conn.handle_auth_request().await.unwrap();
-        server_task.await.unwrap();
+        conn.write.shutdown().await.unwrap();
+
+        let mut wire = Vec::new();
+        server.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(
+            wire,
+            b"( CRAM-MD5 ( ) )\n( PLAIN ( 20:AGFsaWNlAHNlY3JldA== ) )\n"
+        );
+    });
+}
+
+#[test]
+fn rejected_mechanism_is_not_retried_by_cyrus() {
+    run_async(async {
+        let (mut conn, mut server) =
+            connected_conn(Some("alice".into()), Some("secret".into())).await;
+        server
+            .write_all(b"( success ( ( PLAIN ) 0: ) ) ( failure ( 6:denied ) ) ")
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
+        let error = conn.handle_auth_request().await.unwrap_err();
+        assert!(matches!(error, SvnError::AuthFailed(message) if message == "denied"));
+        conn.write.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        server.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire, b"( PLAIN ( 20:AGFsaWNlAHNlY3JldA== ) )\n");
+    });
+}
+
+#[test]
+fn malformed_auth_challenges_are_protocol_errors() {
+    run_async(async {
+        for malformed in [
+            "( step ( ) ) ",
+            "( step ( 42 ) ) ",
+            "( success ( false ) ) ",
+            "( success ( 3:bad ) ) ",
+            "( failure ( ) ) ",
+            "( unsupported ( ) ) ",
+        ] {
+            let (mut conn, mut server) = connected_conn(None, None).await;
+            server
+                .write_all(b"( success ( ( ANONYMOUS ) 0: ) ) ")
+                .await
+                .unwrap();
+            server.write_all(malformed.as_bytes()).await.unwrap();
+            assert!(
+                matches!(conn.handle_auth_request().await, Err(SvnError::Protocol(_))),
+                "{malformed}"
+            );
+        }
     });
 }
 
@@ -276,10 +259,7 @@ fn auth_step_reply_cram_md5_matches_known_vector() {
         let (conn, _server) =
             connected_conn(Some("alice".to_string()), Some("key".to_string())).await;
         let reply = conn
-            .auth_step_reply(
-                "CRAM-MD5",
-                b"The quick brown fox jumps over the lazy dog".to_vec(),
-            )
+            .auth_step_reply("CRAM-MD5", b"The quick brown fox jumps over the lazy dog")
             .unwrap();
         let reply = String::from_utf8(reply).unwrap();
         assert_eq!(reply, "alice 80070713463e7749b90c2dc24911e275");
@@ -290,15 +270,11 @@ fn auth_step_reply_cram_md5_matches_known_vector() {
 fn auth_step_reply_cram_md5_requires_creds() {
     run_async(async {
         let (conn, _server) = connected_conn(None, Some("key".to_string())).await;
-        let err = conn
-            .auth_step_reply("CRAM-MD5", b"challenge".to_vec())
-            .unwrap_err();
+        let err = conn.auth_step_reply("CRAM-MD5", b"challenge").unwrap_err();
         assert!(matches!(err, SvnError::AuthFailed(_)));
 
         let (conn, _server) = connected_conn(Some("alice".to_string()), None).await;
-        let err = conn
-            .auth_step_reply("CRAM-MD5", b"challenge".to_vec())
-            .unwrap_err();
+        let err = conn.auth_step_reply("CRAM-MD5", b"challenge").unwrap_err();
         assert!(matches!(err, SvnError::AuthFailed(_)));
     });
 }
@@ -457,7 +433,6 @@ fn handshake_writes_expected_client_greeting() {
             ]);
             let mut expected_bytes = Vec::new();
             encode_item(&expected, &mut expected_bytes);
-            expected_bytes.push(b'\n');
             assert_eq!(client_greeting, expected_bytes);
 
             let auth_request = SvnItem::List(vec![
@@ -539,7 +514,6 @@ fn handshake_skips_leading_garbage_for_tunneled_connections() {
             ]);
             let mut expected_bytes = Vec::new();
             encode_item(&expected, &mut expected_bytes);
-            expected_bytes.push(b'\n');
             assert_eq!(client_greeting, expected_bytes);
 
             let auth_request = SvnItem::List(vec![
@@ -637,27 +611,29 @@ fn write_item_applies_security_layer_and_chunks() {
         ]);
         let mut plain = Vec::new();
         encode_item(&item, &mut plain);
-        plain.push(b'\n');
 
         conn.write_item(&item).await.unwrap();
 
         let mut got = vec![0u8; plain.len()];
         server.read_exact(&mut got).await.unwrap();
         assert_eq!(got, invert_bytes(&plain));
-        assert_eq!(*encode_calls.lock().unwrap(), chunk_sizes(plain.len(), 8));
+        assert_eq!(
+            *encode_calls.lock().unwrap(),
+            plain.chunks(8).map(<[u8]>::len).collect::<Vec<_>>()
+        );
     });
 }
 
 #[cfg(feature = "cyrus-sasl")]
 #[test]
-fn write_item_security_layer_skips_chunking_when_max_outbuf_zero() {
+fn write_item_fits_in_one_protected_frame() {
     run_async(async {
         let (mut conn, mut server) = connected_conn(None, None).await;
 
         let encode_calls = Arc::new(Mutex::new(Vec::<usize>::new()));
         let decode_calls = Arc::new(Mutex::new(Vec::<usize>::new()));
         conn.sasl = Some(Box::new(DummySecurityLayer {
-            max: 0,
+            max: 64,
             encode_calls: encode_calls.clone(),
             decode_calls,
         }));
@@ -665,7 +641,6 @@ fn write_item_security_layer_skips_chunking_when_max_outbuf_zero() {
         let item = SvnItem::String(vec![b'a'; 10]);
         let mut plain = Vec::new();
         encode_item(&item, &mut plain);
-        plain.push(b'\n');
 
         conn.write_item(&item).await.unwrap();
 
@@ -685,7 +660,7 @@ fn read_item_decodes_with_security_layer() {
         let encode_calls = Arc::new(Mutex::new(Vec::<usize>::new()));
         let decode_calls = Arc::new(Mutex::new(Vec::<usize>::new()));
         conn.sasl = Some(Box::new(DummySecurityLayer {
-            max: 0,
+            max: 64,
             encode_calls,
             decode_calls: decode_calls.clone(),
         }));
@@ -697,7 +672,6 @@ fn read_item_decodes_with_security_layer() {
         ]);
         let mut plain = Vec::new();
         encode_item(&item, &mut plain);
-        plain.push(b'\n');
         let wire = invert_bytes(&plain);
         server.write_all(&wire).await.unwrap();
         server.flush().await.unwrap();
@@ -740,11 +714,59 @@ fn write_cmd_failure_early_applies_security_layer_and_chunks() {
 
         let mut plain = Vec::new();
         encode_item(&item, &mut plain);
-        plain.push(b'\n');
 
         let mut got = vec![0u8; plain.len()];
         server.read_exact(&mut got).await.unwrap();
         assert_eq!(got, invert_bytes(&plain));
-        assert_eq!(*encode_calls.lock().unwrap(), chunk_sizes(plain.len(), 7));
+        assert_eq!(
+            *encode_calls.lock().unwrap(),
+            plain.chunks(7).map(<[u8]>::len).collect::<Vec<_>>()
+        );
+    });
+}
+
+#[cfg(feature = "cyrus-sasl")]
+#[test]
+fn sasl_switch_preserves_partial_frame_after_plaintext_success() {
+    // Emulate a frame with a one-byte length prefix that looks like whitespace.
+    // The decoder must see that byte even when the payload arrives later.
+    #[derive(Default)]
+    struct FrameDecoder(Vec<u8>);
+
+    impl SaslSecurityLayer for FrameDecoder {
+        fn max_outbuf(&self) -> std::num::NonZeroUsize {
+            std::num::NonZeroUsize::MAX
+        }
+
+        fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
+            Ok(input.to_vec())
+        }
+
+        fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
+            self.0.extend_from_slice(input);
+            assert_eq!(self.0[0], 10);
+            if self.0.len() < 11 {
+                return Ok(Vec::new());
+            }
+            Ok(self.0[1..].to_vec())
+        }
+    }
+
+    run_async(async {
+        for split in [1, 4, 11] {
+            let (mut conn, mut server) = connected_conn(None, None).await;
+            let frame = b"\n7:payload ";
+            conn.buf.extend_from_slice(b"( success ( ) ) ");
+            conn.buf.extend_from_slice(&frame[..split]);
+            conn.read_item().await.unwrap();
+            conn.enable_security_layer(Box::<FrameDecoder>::default())
+                .unwrap();
+
+            server.write_all(&frame[split..]).await.unwrap();
+            assert_eq!(
+                conn.read_item().await.unwrap(),
+                SvnItem::String(b"payload".to_vec())
+            );
+        }
     });
 }

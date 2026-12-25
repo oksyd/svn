@@ -3,7 +3,7 @@
 [![Crates.io version](https://img.shields.io/crates/v/svn.svg)](https://crates.io/crates/svn)
 [![API documentation](https://img.shields.io/docsrs/svn?logo=rust)](https://docs.rs/svn)
 [![CI status](https://github.com/oksyd/svn/actions/workflows/ci.yaml/badge.svg)](https://github.com/oksyd/svn/actions/workflows/ci.yaml)
-[![MSRV 1.100.0](https://img.shields.io/badge/MSRV-1.100.0-informational)](Cargo.toml)
+[![MSRV 1.100.1](https://img.shields.io/badge/MSRV-1.100.1-informational)](Cargo.toml)
 
 An async Subversion client library for Rust, built on Tokio. Read repository
 contents and history, export directories, and commit changes over `svn://` or
@@ -12,7 +12,7 @@ contents and history, export directories, and commit changes over `svn://` or
 [Crates.io](https://crates.io/crates/svn) · [API documentation](https://docs.rs/svn) ·
 [Examples](examples/README.md) · [CI](https://github.com/oksyd/svn/actions/workflows/ci.yaml)
 
-Requires Rust 1.100.0 or newer. Supports remote repository access; working copy
+Requires Rust 1.100.1 or newer. Supports remote repository access; working copy
 management and `http://`, `https://`, and `file://` transports are outside its scope.
 
 ## Usage

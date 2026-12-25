@@ -56,7 +56,7 @@ impl RaSvnConnection {
         ]);
         self.write_item(&response).await?;
 
-        self.handle_auth_request_initial().await?;
+        self.handle_auth_request().await?;
 
         let repos_info = self.read_command_response().await?;
         let params = repos_info.success_params("repos-info")?;

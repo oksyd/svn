@@ -18,11 +18,6 @@ impl RaSvnConnection {
     ) -> Result<(), SvnError> {
         self.write_buf.clear();
         encode_command_item(command, &params, &mut self.write_buf);
-        self.write_buf.push(b'\n');
-
-        let buf = std::mem::take(&mut self.write_buf);
-        let result = self.write_wire_bytes(&buf).await;
-        self.write_buf = buf;
-        result
+        self.flush_write_buf().await
     }
 }

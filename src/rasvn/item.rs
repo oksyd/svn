@@ -104,24 +104,7 @@ impl Display for SvnItem {
 }
 
 pub(crate) fn encode_item(item: &SvnItem, out: &mut Vec<u8>) {
-    let mut enc = WireEncoder::new(out);
-    encode_item_with(&mut enc, item);
-}
-
-fn encode_item_with(enc: &mut WireEncoder<'_>, item: &SvnItem) {
-    match item {
-        SvnItem::Word(w) => enc.word(w),
-        SvnItem::Number(n) => enc.number(*n),
-        SvnItem::Bool(b) => enc.bool(*b),
-        SvnItem::String(s) => enc.string_bytes(s),
-        SvnItem::List(items) => {
-            enc.list_start();
-            for item in items {
-                encode_item_with(enc, item);
-            }
-            enc.list_end();
-        }
-    }
+    WireEncoder::new(out).item(item);
 }
 
 #[cfg(test)]
@@ -141,7 +124,15 @@ mod tests {
 
         let mut bytes = Vec::new();
         encode_item(&item, &mut bytes);
-        assert_eq!(bytes, b"( word 22 6:string ( sublist ) ) ");
+        assert_eq!(bytes, b"( word 22 6:string ( sublist ) )\n");
+    }
+
+    #[test]
+    fn auth_tokens_have_one_separator_and_preserve_payload_whitespace() {
+        let mut bytes = Vec::new();
+        encode_item(&SvnItem::String(b"\xff \r\n".to_vec()), &mut bytes);
+        encode_item(&SvnItem::String(Vec::new()), &mut bytes);
+        assert_eq!(bytes, b"4:\xff \r\n\n0:\n");
     }
 
     #[test]
@@ -166,7 +157,7 @@ mod tests {
         encode_item(&item, &mut bytes);
         assert_eq!(
             bytes,
-            b"( 2 ( edit-pipeline svndiff1 accepts-svndiff2 absent-entries depth mergeinfo log-revprops ) 27:svn://example.com:3690/repo 16:prototype-ra_svn ( ) ) "
+            b"( 2 ( edit-pipeline svndiff1 accepts-svndiff2 absent-entries depth mergeinfo log-revprops ) 27:svn://example.com:3690/repo 16:prototype-ra_svn ( ) )\n"
         );
     }
 
@@ -179,7 +170,7 @@ mod tests {
 
         let mut bytes = Vec::new();
         encode_item(&item, &mut bytes);
-        assert_eq!(bytes, b"( CRAM-MD5 ( ) ) ");
+        assert_eq!(bytes, b"( CRAM-MD5 ( ) )\n");
     }
 
     #[test]
@@ -191,22 +182,19 @@ mod tests {
 
         let mut bytes = Vec::new();
         encode_item(&item, &mut bytes);
-        assert_eq!(bytes, b"( ANONYMOUS ( 0: ) ) ");
+        assert_eq!(bytes, b"( ANONYMOUS ( 0: ) )\n");
     }
 
     #[test]
-    fn auth_response_plain_encodes_binary_token_inside_tuple() {
+    fn nested_binary_strings_preserve_nul_bytes() {
         let item = SvnItem::List(vec![
-            SvnItem::Word("PLAIN".to_string()),
+            SvnItem::Word("binary".to_string()),
             SvnItem::List(vec![SvnItem::String(vec![0, b'u', 0, b'p'])]),
         ]);
 
         let mut bytes = Vec::new();
         encode_item(&item, &mut bytes);
 
-        let mut expected = b"( PLAIN ( 4:".to_vec();
-        expected.extend_from_slice(&[0, b'u', 0, b'p']);
-        expected.extend_from_slice(b" ) ) ");
-        assert_eq!(bytes, expected);
+        assert_eq!(bytes, b"( binary ( 4:\0u\0p ) )\n");
     }
 }

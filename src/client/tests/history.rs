@@ -156,7 +156,7 @@ fn log_all_requests_and_merges_standard_and_custom_revprops() {
             let server_task = tokio::spawn(async move {
                 assert_eq!(
                     read_line(&mut server).await,
-                    b"( log ( ( 5:trunk ) ( 2 ) ( 1 ) false true 0 false all-revprops ( ) ) ) \n"
+                    b"( log ( ( 5:trunk ) ( 2 ) ( 1 ) false true 0 false all-revprops ( ) ) )\n"
                 );
                 write_item_line(&mut server, &auth_request("realm")).await;
                 write_item_line(&mut server, &log_entry_item).await;

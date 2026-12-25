@@ -18,7 +18,6 @@ pub(crate) fn run_async<T>(f: impl Future<Output = T>) -> T {
 pub(crate) fn encode_line(item: &SvnItem) -> Vec<u8> {
     let mut buf = Vec::new();
     encode_item(item, &mut buf);
-    buf.push(b'\n');
     buf
 }
 

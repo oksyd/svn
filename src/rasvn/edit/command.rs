@@ -227,6 +227,5 @@ pub(crate) fn encode_editor_command(
         }
     }
     enc.list_end();
-    enc.newline();
     Ok(())
 }

@@ -2,7 +2,7 @@ use super::SvnItem;
 use super::encode_item;
 use super::parse::{parse_repos_info, parse_server_error, parse_word_list};
 #[cfg(feature = "cyrus-sasl")]
-use super::sasl::{CyrusSasl, SASL_CONTINUE, base64_decode, base64_encode};
+use super::sasl::{CyrusSasl, SaslSecurityLayer, SaslStatus};
 use super::wire::encode_command_item;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -20,31 +20,6 @@ mod handshake;
 mod io;
 #[cfg(test)]
 mod tests;
-
-type AuthMechanismChoice = (String, Option<Vec<u8>>);
-type AuthMechanismChoices = Vec<AuthMechanismChoice>;
-
-#[cfg(feature = "cyrus-sasl")]
-trait SaslSecurityLayer: Send {
-    fn max_outbuf(&self) -> u32;
-    fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError>;
-    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError>;
-}
-
-#[cfg(feature = "cyrus-sasl")]
-impl SaslSecurityLayer for CyrusSasl {
-    fn max_outbuf(&self) -> u32 {
-        CyrusSasl::max_outbuf(self)
-    }
-
-    fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
-        CyrusSasl::encode(self, input)
-    }
-
-    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
-        CyrusSasl::decode(self, input)
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct CommandResponse {
@@ -77,10 +52,6 @@ impl CommandResponse {
 
     pub(crate) fn failure_server_error(&self) -> crate::ServerError {
         parse_server_error(&self.errors)
-    }
-
-    pub(crate) fn failure_message(&self) -> String {
-        self.failure_server_error().message_summary()
     }
 }
 

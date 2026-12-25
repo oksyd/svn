@@ -30,7 +30,7 @@ pub(crate) async fn send_report(
 fn encode_report_command(cmd: &ReportCommand, out: &mut Vec<u8>) -> Result<bool, SvnError> {
     let mut enc = WireEncoder::new(out);
     enc.list_start();
-    match cmd {
+    let done = match cmd {
         ReportCommand::SetPath {
             path,
             rev,
@@ -50,20 +50,14 @@ fn encode_report_command(cmd: &ReportCommand, out: &mut Vec<u8>) -> Result<bool,
             }
             enc.list_end();
             enc.word(depth.as_word());
-            enc.list_end();
-            enc.list_end();
-            enc.newline();
-            Ok(false)
+            false
         }
         ReportCommand::DeletePath { path } => {
             let path = validate_rel_path_ref(path)?;
             enc.word("delete-path");
             enc.list_start();
             enc.string_str(path.as_ref());
-            enc.list_end();
-            enc.list_end();
-            enc.newline();
-            Ok(false)
+            false
         }
         ReportCommand::LinkPath {
             path,
@@ -86,26 +80,20 @@ fn encode_report_command(cmd: &ReportCommand, out: &mut Vec<u8>) -> Result<bool,
             }
             enc.list_end();
             enc.word(depth.as_word());
-            enc.list_end();
-            enc.list_end();
-            enc.newline();
-            Ok(false)
+            false
         }
         ReportCommand::FinishReport => {
             enc.word("finish-report");
             enc.list_start();
-            enc.list_end();
-            enc.list_end();
-            enc.newline();
-            Ok(true)
+            true
         }
         ReportCommand::AbortReport => {
             enc.word("abort-report");
             enc.list_start();
-            enc.list_end();
-            enc.list_end();
-            enc.newline();
-            Ok(true)
+            true
         }
-    }
+    };
+    enc.list_end();
+    enc.list_end();
+    Ok(done)
 }

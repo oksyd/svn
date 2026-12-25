@@ -2,7 +2,7 @@
 name = "svn"
 version = "0.1.17"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 description = "Async Rust SVN client for Subversion svn://, svn+ssh://, and ra_svn workflows."
 readme = "README.md"
@@ -24,23 +24,23 @@ include = [
 [features]
 default = []
 serde = ["dep:serde"]
-cyrus-sasl = ["dep:base64", "dep:libloading"]
+cyrus-sasl = ["dep:libloading"]
 ssh = ["dep:russh"]
 
 [dependencies]
-base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hmac = { version = "0.13.0", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-libloading = { version = "0.9.0", default-features = false, optional = true }
-lz4_flex = { version = "0.14.0", default-features = false, features = ["std"] }
+libloading = { version = "0.9.1", default-features = false, optional = true }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
 md-5 = { version = "0.11.0", default-features = false }
-russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa"], optional = true }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "std"], optional = true }
-thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
-tokio = { version = "1.54.1", default-features = false, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-similar = { version = "3.2.1", default-features = false, features = ["text"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"], optional = true }
+similar = { version = "3.3.0", default-features = false, features = ["text"] }
+thiserror = { version = "2.0.24", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 criterion = "0.8.2"

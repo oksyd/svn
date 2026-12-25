@@ -1,368 +1,274 @@
 use super::*;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+type BuiltinMechanism = (&'static str, Option<Vec<u8>>);
+
+enum Challenge {
+    Step(Vec<u8>),
+    Success(Option<Vec<u8>>),
+    Failure(String),
+}
+
+impl Challenge {
+    fn parse(item: SvnItem) -> Result<Self, SvnError> {
+        let SvnItem::List(parts) = item else {
+            return Err(SvnError::Protocol("auth challenge not a list".into()));
+        };
+        let mut parts = parts.into_iter();
+        let (Some(SvnItem::Word(kind)), Some(SvnItem::List(args))) = (parts.next(), parts.next())
+        else {
+            return Err(SvnError::Protocol("invalid auth challenge".into()));
+        };
+        match (kind.as_str(), args.into_iter().next()) {
+            ("step", Some(SvnItem::String(token))) => Ok(Self::Step(token)),
+            ("success", None) => Ok(Self::Success(None)),
+            ("success", Some(SvnItem::String(token))) => Ok(Self::Success(Some(token))),
+            ("failure", Some(SvnItem::String(message))) => Ok(Self::Failure(
+                String::from_utf8_lossy(&message).into_owned(),
+            )),
+            _ => Err(SvnError::Protocol(format!(
+                "invalid auth challenge: {kind}"
+            ))),
+        }
+    }
+}
+
 impl RaSvnConnection {
-    pub(crate) async fn handle_auth_request_initial(&mut self) -> Result<(), SvnError> {
-        let auth_req = self.read_command_response().await?;
-        self.handle_auth_request_response(&auth_req).await
-    }
-
     pub(crate) async fn handle_auth_request(&mut self) -> Result<(), SvnError> {
-        let auth_req = self.read_command_response().await?;
-        self.handle_auth_request_response(&auth_req).await
-    }
-
-    async fn handle_auth_request_response(
-        &mut self,
-        auth_req: &CommandResponse,
-    ) -> Result<(), SvnError> {
-        if auth_req.is_failure() {
-            if let Some(first) = auth_req.errors.first().and_then(|e| e.as_list())
-                && first.len() >= 4
-            {
-                let code = first[0].as_u64().unwrap_or_default();
-                let message = first[1]
-                    .as_string()
-                    .unwrap_or_else(|| "<non-utf8>".to_string());
-                let file = first[2]
-                    .as_string()
-                    .unwrap_or_else(|| "<non-utf8>".to_string());
-                let line = first[3].as_u64().unwrap_or_default();
-                debug!(code, message = %message, file = %file, line, "auth-request failed");
-            }
-            debug!(
-                message = %auth_req.failure_message(),
-                "auth-request command response is failure"
-            );
-        }
-        let params = auth_req.success_params("auth-request")?;
-        if params.len() < 2 {
-            return Err(SvnError::Protocol("auth-request params too short".into()));
-        }
-        let mechs = params[0]
-            .as_list()
-            .ok_or_else(|| SvnError::Protocol("auth mechs not a list".into()))?;
+        let request = self.read_command_response().await?;
+        let [mechs, SvnItem::String(realm), ..] = request.success_params("auth-request")? else {
+            return Err(SvnError::Protocol("invalid auth request".into()));
+        };
+        let mut mechs = parse_word_list(mechs, "auth mechanisms")?;
         if mechs.is_empty() {
-            debug!("auth-request has empty mechanism list (no auth required)");
             return Ok(());
         }
-        let realm = params[1]
-            .as_string()
-            .unwrap_or_else(|| "<unknown>".to_string());
-        debug!(realm = %realm, "server requires authentication");
+        debug!(realm = %String::from_utf8_lossy(realm), ?mechs, "server requires authentication");
 
-        let mech_words: Vec<String> = mechs.into_iter().filter_map(|m| m.as_word()).collect();
-        debug!(mechs = ?mech_words, "auth mechanisms offered");
-
-        match self.handle_auth_request_builtin(&mech_words).await {
-            Ok(()) => Ok(()),
-            Err(builtin_err) => {
-                #[cfg(feature = "cyrus-sasl")]
-                {
-                    if matches!(
-                        &builtin_err,
-                        SvnError::AuthUnavailable | SvnError::AuthFailed(_)
-                    ) {
-                        match self.handle_auth_request_cyrus_sasl(&mech_words).await {
-                            Ok(()) => Ok(()),
-                            Err(SvnError::AuthUnavailable) => Err(builtin_err),
-                            Err(err) => Err(err),
-                        }
-                    } else {
-                        Err(builtin_err)
-                    }
-                }
-
-                #[cfg(not(feature = "cyrus-sasl"))]
-                {
-                    Err(builtin_err)
-                }
-            }
-        }
-    }
-
-    async fn handle_auth_request_builtin(&mut self, mechs: &[String]) -> Result<(), SvnError> {
-        let mechs_to_try = self.select_mechs(mechs)?;
-        let mut last_failure = None::<String>;
-
-        for (mech, initial) in mechs_to_try {
-            debug!(mech = %mech, "trying auth mechanism");
-
-            let token_tuple = match initial {
-                Some(token) => SvnItem::List(vec![SvnItem::String(token)]),
-                None => SvnItem::List(Vec::new()),
-            };
-            self.write_item(&SvnItem::List(vec![
-                SvnItem::Word(mech.clone()),
-                token_tuple,
-            ]))
-            .await?;
-
+        let mut last_error = SvnError::AuthUnavailable;
+        for (mech, initial) in self.select_mechs(&mechs) {
+            debug!(mech, "trying auth mechanism");
+            self.send_auth_response(mech, initial).await?;
             loop {
-                let challenge = self.read_item().await?;
-                let SvnItem::List(parts) = challenge else {
-                    return Err(SvnError::Protocol("invalid auth challenge".into()));
-                };
-                let Some(kind) = parts.first().and_then(|i| i.as_word()) else {
-                    return Err(SvnError::Protocol("invalid auth challenge kind".into()));
-                };
-                match kind.as_str() {
-                    "step" => {
-                        debug!(mech = %mech, "auth challenge step");
-                        let token = parts
-                            .get(1)
-                            .and_then(|i| i.as_list())
-                            .and_then(|list| list.first().and_then(|i| i.as_bytes_string()))
-                            .ok_or_else(|| SvnError::Protocol("auth step missing token".into()))?;
-                        let reply = self.auth_step_reply(&mech, token)?;
+                match Challenge::parse(self.read_item().await?)? {
+                    Challenge::Step(token) => {
+                        let reply = self.auth_step_reply(mech, &token)?;
                         self.write_item(&SvnItem::String(reply)).await?;
                     }
-                    "success" => return Ok(()),
-                    "failure" => {
-                        let message = parts
-                            .get(1)
-                            .and_then(|i| i.as_list())
-                            .and_then(|list| list.first().and_then(|i| i.as_string()))
-                            .unwrap_or_else(|| "auth failed".to_string());
-                        debug!(mech = %mech, message = %message, "auth mechanism failed");
-                        last_failure = Some(message);
+                    Challenge::Success(token) => return check_success_data(token),
+                    Challenge::Failure(message) => {
+                        debug!(mech, %message, "auth mechanism failed");
+                        // Never retry the same rejected mechanism through Cyrus.
+                        mechs.retain(|offered| offered != mech);
+                        last_error = SvnError::AuthFailed(message);
                         break;
-                    }
-                    other => {
-                        return Err(SvnError::Protocol(format!(
-                            "unexpected auth challenge: {other}"
-                        )));
                     }
                 }
             }
         }
 
-        Err(SvnError::AuthFailed(
-            last_failure.unwrap_or_else(|| "auth failed".to_string()),
-        ))
+        #[cfg(feature = "cyrus-sasl")]
+        if !mechs.is_empty() {
+            match self.authenticate_cyrus(&mechs).await {
+                Err(SvnError::AuthUnavailable) => {}
+                result => return result,
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn send_auth_response(
+        &mut self,
+        mech: &str,
+        initial: Option<Vec<u8>>,
+    ) -> Result<(), SvnError> {
+        // svnserve decodes every initial response as Base64. Only subsequent
+        // CRAM-MD5 challenges and replies are sent as raw bytes.
+        let tokens = initial
+            .into_iter()
+            .map(|token| SvnItem::String(STANDARD.encode(token).into_bytes()))
+            .collect();
+        self.write_item(&SvnItem::List(vec![
+            SvnItem::Word(mech.to_owned()),
+            SvnItem::List(tokens),
+        ]))
+        .await
     }
 
     #[cfg(feature = "cyrus-sasl")]
-    async fn handle_auth_request_cyrus_sasl(&mut self, mechs: &[String]) -> Result<(), SvnError> {
-        let mechstring = if mechs.iter().any(|m| m == "EXTERNAL") {
-            "EXTERNAL".to_string()
-        } else if mechs.iter().any(|m| m == "ANONYMOUS") {
-            "ANONYMOUS".to_string()
-        } else {
-            mechs.join(" ")
-        };
-
-        let mechlist = std::ffi::CString::new(mechstring)
-            .map_err(|_| SvnError::Protocol("SASL mech list contains NUL byte".into()))?;
-        let mechlist = mechlist.as_c_str();
-
+    async fn authenticate_cyrus(&mut self, mechs: &[String]) -> Result<(), SvnError> {
         let mut sasl = CyrusSasl::new(
             &self.host,
             self.username.as_deref(),
             self.password.as_deref(),
-            false,
+            self.is_tunneled,
             self.local_addrport.as_deref(),
             self.remote_addrport.as_deref(),
         )?;
 
-        let (mech, initial, mut rc) = sasl.client_start(mechlist)?;
+        let (mech, initial, mut status) = sasl.client_start(mechs)?;
+        let initial = initial.or_else(|| (mech == "EXTERNAL").then(Vec::new));
+        self.send_auth_response(&mech, initial).await?;
 
-        let mut initial_token = None;
-        if initial.is_some() || mech == "EXTERNAL" {
-            let raw = initial.unwrap_or_default();
-            initial_token = Some(base64_encode(&raw));
-        }
-
-        let token_tuple = match initial_token {
-            Some(token) => SvnItem::List(vec![SvnItem::String(token)]),
-            None => SvnItem::List(Vec::new()),
-        };
-        self.write_item(&SvnItem::List(vec![
-            SvnItem::Word(mech.clone()),
-            token_tuple,
-        ]))
-        .await?;
-
-        let mut last_status = None::<String>;
-        while rc == SASL_CONTINUE {
-            let challenge = self.read_item().await?;
-            let SvnItem::List(parts) = challenge else {
-                return Err(SvnError::Protocol("invalid SASL challenge".into()));
-            };
-            let Some(kind) = parts.first().and_then(|i| i.as_word()) else {
-                return Err(SvnError::Protocol("invalid SASL challenge kind".into()));
-            };
-            last_status = Some(kind.clone());
-
-            match kind.as_str() {
-                "failure" => {
-                    let message = parts
-                        .get(1)
-                        .and_then(|i| i.as_list())
-                        .and_then(|list| list.first().and_then(|i| i.as_string()))
-                        .unwrap_or_else(|| "auth failed".to_string());
-                    return Err(SvnError::AuthFailed(message));
+        loop {
+            let challenge = Challenge::parse(self.read_item().await?)?;
+            let (token, is_final) = match (status, challenge) {
+                (_, Challenge::Failure(message)) => return Err(SvnError::AuthFailed(message)),
+                (SaslStatus::Complete, Challenge::Success(token)) => {
+                    check_success_data(token)?;
+                    break;
                 }
-                "success" | "step" => {}
-                other => {
-                    return Err(SvnError::Protocol(format!(
-                        "unexpected SASL challenge: {other}"
-                    )));
-                }
-            }
-
-            let token = parts
-                .get(1)
-                .and_then(|i| i.as_list())
-                .and_then(|list| {
-                    list.first().and_then(|i| {
-                        i.as_string()
-                            .map(|s| s.split_whitespace().collect::<String>().into_bytes())
-                    })
-                })
-                .ok_or_else(|| SvnError::Protocol("SASL step missing token".into()))?;
-            let token = if mech == "CRAM-MD5" {
-                token
-            } else {
-                base64_decode(&token)?
+                (SaslStatus::Continue, Challenge::Step(token)) => (token, false),
+                (SaslStatus::Continue, Challenge::Success(Some(token))) => (token, true),
+                _ => return Err(SvnError::Protocol("unexpected SASL challenge".into())),
             };
 
-            let (out, next_rc) = sasl.client_step(&token)?;
-            rc = next_rc;
-
-            if kind == "success" {
+            let token = decode_sasl_token(&mech, token)?;
+            let (reply, next) = sasl.client_step(token)?;
+            status = next;
+            if is_final {
+                // Success data completes the exchange without a client response.
+                if status != SaslStatus::Complete {
+                    return Err(SvnError::Protocol("incomplete SASL negotiation".into()));
+                }
                 break;
             }
 
-            let out = out.unwrap_or_default();
-            let out = if mech == "CRAM-MD5" {
-                out
+            let reply = if mech == "CRAM-MD5" {
+                reply
             } else {
-                base64_encode(&out)
+                STANDARD.encode(reply).into_bytes()
             };
-            self.write_item(&SvnItem::String(out)).await?;
+            self.write_item(&SvnItem::String(reply)).await?;
         }
 
-        if !matches!(last_status.as_deref(), Some("success")) {
-            let item = self.read_item().await?;
-            let SvnItem::List(parts) = item else {
-                return Err(SvnError::Protocol("invalid SASL final response".into()));
-            };
-            let Some(kind) = parts.first().and_then(|i| i.as_word()) else {
-                return Err(SvnError::Protocol("invalid SASL final kind".into()));
-            };
-            match kind.as_str() {
-                "success" => {}
-                "failure" => {
-                    let message = parts
-                        .get(1)
-                        .and_then(|i| i.as_list())
-                        .and_then(|list| list.first().and_then(|i| i.as_string()))
-                        .unwrap_or_else(|| "auth failed".to_string());
-                    return Err(SvnError::AuthFailed(message));
-                }
-                other => {
-                    return Err(SvnError::Protocol(format!(
-                        "unexpected SASL final response: {other}"
-                    )));
-                }
-            }
-        }
-
-        let ssf = sasl.ssf()?;
-        if ssf > 0 {
-            if self.pos < self.buf.len() {
-                let encrypted = self.buf[self.pos..].to_vec();
-                self.buf.clear();
-                self.pos = 0;
-
-                let decoded = sasl.decode(&encrypted)?;
-                self.buf.extend_from_slice(&decoded);
-            } else if self.pos > 0 {
-                self.buf.clear();
-                self.pos = 0;
-            }
-
-            self.sasl = Some(Box::new(sasl));
+        // A later auth request runs inside the existing security layer.
+        if self.sasl.is_none()
+            && let Some(layer) = sasl.into_security_layer()?
+        {
+            self.enable_security_layer(layer)?;
         }
         Ok(())
     }
 
-    fn select_mechs(&self, mechs: &[String]) -> Result<AuthMechanismChoices, SvnError> {
-        let has_user = self.username.as_ref().is_some_and(|u| !u.trim().is_empty());
-        let has_pass = self.password.as_ref().is_some();
-
-        let mut out = Vec::new();
-
-        if self.is_tunneled && mechs.iter().any(|m| m == "EXTERNAL") {
-            out.push(("EXTERNAL".to_string(), Some(Vec::new())));
+    pub(super) fn select_mechs(&self, mechs: &[String]) -> Vec<BuiltinMechanism> {
+        let offered = |name: &str| mechs.iter().any(|m| m == name);
+        let mut choices = Vec::new();
+        if self.is_tunneled && offered("EXTERNAL") {
+            choices.push(("EXTERNAL", Some(Vec::new())));
         }
 
-        if has_user && has_pass && mechs.iter().any(|m| m == "CRAM-MD5") {
-            out.push(("CRAM-MD5".to_string(), None));
+        if let (Some(user), Some(pass)) = (self.username.as_deref(), self.password.as_deref())
+            && !user.trim().is_empty()
+        {
+            if offered("CRAM-MD5") {
+                choices.push(("CRAM-MD5", None));
+            }
+            if offered("PLAIN") {
+                let mut token = Vec::with_capacity(user.len() + pass.len() + 2);
+                token.push(0);
+                token.extend_from_slice(user.as_bytes());
+                token.push(0);
+                token.extend_from_slice(pass.as_bytes());
+                choices.push(("PLAIN", Some(token)));
+            }
         }
-
-        if has_user && has_pass && mechs.iter().any(|m| m == "PLAIN") {
-            let user = self.username.clone().unwrap_or_default();
-            let pass = self.password.clone().unwrap_or_default();
-            let mut token = Vec::with_capacity(user.len() + pass.len() + 2);
-            token.push(0);
-            token.extend_from_slice(user.as_bytes());
-            token.push(0);
-            token.extend_from_slice(pass.as_bytes());
-            out.push(("PLAIN".to_string(), Some(token)));
+        if offered("ANONYMOUS") {
+            choices.push(("ANONYMOUS", Some(Vec::new())));
         }
-
-        if mechs.iter().any(|m| m == "ANONYMOUS") {
-            out.push(("ANONYMOUS".to_string(), Some(Vec::new())));
+        if choices.is_empty() && offered("EXTERNAL") {
+            choices.push(("EXTERNAL", Some(Vec::new())));
         }
-
-        if out.is_empty() && mechs.iter().any(|m| m == "EXTERNAL") {
-            out.push(("EXTERNAL".to_string(), Some(Vec::new())));
-        }
-
-        if out.is_empty() {
-            Err(SvnError::AuthUnavailable)
-        } else {
-            Ok(out)
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn select_mech(&self, mechs: &[String]) -> Result<AuthMechanismChoice, SvnError> {
-        let Some(choice) = self.select_mechs(mechs)?.into_iter().next() else {
-            return Err(SvnError::AuthUnavailable);
-        };
-        Ok(choice)
+        choices
     }
 
     pub(super) fn auth_step_reply(
         &self,
         mech: &str,
-        challenge: Vec<u8>,
+        challenge: &[u8],
     ) -> Result<Vec<u8>, SvnError> {
-        match mech {
-            "CRAM-MD5" => {
-                let user = self
-                    .username
-                    .clone()
-                    .ok_or_else(|| SvnError::AuthFailed("missing username".into()))?;
-                let pass = self
-                    .password
-                    .clone()
-                    .ok_or_else(|| SvnError::AuthFailed("missing password".into()))?;
-                let mut mac = Hmac::<Md5>::new_from_slice(pass.as_bytes())
-                    .map_err(|_| SvnError::Protocol("failed to create HMAC-MD5".into()))?;
-                mac.update(&challenge);
-                let digest = mac.finalize().into_bytes();
-                let hex = hex::encode(digest);
-                Ok(format!("{user} {hex}").into_bytes())
-            }
-            "PLAIN" | "ANONYMOUS" | "EXTERNAL" => Err(SvnError::Protocol(format!(
+        if mech != "CRAM-MD5" {
+            return Err(SvnError::Protocol(format!(
                 "unexpected auth step for {mech}"
-            ))),
-            other => Err(SvnError::Protocol(format!(
-                "auth step not implemented for {other}"
-            ))),
+            )));
         }
+        let user = self
+            .username
+            .as_deref()
+            .ok_or_else(|| SvnError::AuthFailed("missing username".into()))?;
+        let pass = self
+            .password
+            .as_deref()
+            .ok_or_else(|| SvnError::AuthFailed("missing password".into()))?;
+        let mut mac = Hmac::<Md5>::new_from_slice(pass.as_bytes())
+            .map_err(|_| SvnError::Protocol("failed to create HMAC-MD5".into()))?;
+        mac.update(challenge);
+        let hex = hex::encode(mac.finalize().into_bytes());
+        Ok(format!("{user} {hex}").into_bytes())
+    }
+}
+
+// A mechanism which has already finished cannot process further challenge data.
+fn check_success_data(token: Option<Vec<u8>>) -> Result<(), SvnError> {
+    if token.is_some_and(|bytes| !bytes.is_empty()) {
+        return Err(SvnError::Protocol(
+            "unexpected authentication success data".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cyrus-sasl")]
+fn decode_sasl_token(mech: &str, mut token: Vec<u8>) -> Result<Vec<u8>, SvnError> {
+    if mech == "CRAM-MD5" {
+        return Ok(token);
+    }
+    // svnserve wraps Base64 at 76 columns and also terminates short tokens with LF.
+    token.retain(|b| !matches!(b, b'\r' | b'\n'));
+    STANDARD
+        .decode(token)
+        .map_err(|_| SvnError::Protocol("invalid base64 SASL token".into()))
+}
+
+#[cfg(all(test, feature = "cyrus-sasl"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn decodes_wrapped_base64_and_short_tokens_with_a_trailing_newline() {
+        for ending in ["\n", "\r\n"] {
+            let short = format!("/w=={ending}");
+            assert_eq!(
+                decode_sasl_token("GSSAPI", short.into_bytes()).unwrap(),
+                [0xff]
+            );
+
+            let wrapped = format!("{}{ending}AA=={ending}", "A".repeat(76));
+            assert_eq!(
+                decode_sasl_token("GSSAPI", wrapped.into_bytes()).unwrap(),
+                [0; 58]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_base64_instead_of_stripping_arbitrary_whitespace() {
+        for invalid in ["Y WJj", "Y\tWJj", "Y\u{a0}WJj", "YW@j", "YQ=\n"] {
+            assert!(matches!(
+                decode_sasl_token("GSSAPI", invalid.as_bytes().to_vec()),
+                Err(SvnError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn cram_md5_preserves_raw_bytes() {
+        let challenge = b"\xff \t<123@svn>\r\n";
+        assert_eq!(
+            decode_sasl_token("CRAM-MD5", challenge.to_vec()).unwrap(),
+            challenge
+        );
     }
 }

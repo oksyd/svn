@@ -2,125 +2,77 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    paths-ignore: ['**/*.md']
   pull_request:
+    paths-ignore: ['**/*.md']
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  lint:
+  linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - &cargo-cache
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-1.100.0-lint-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-1.100.0-
-            cargo-${{ runner.os }}-
-      - run: cargo fmt --check
+            target/debug/
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --lib
+      - run: cargo test --locked --lib --features serde
+      - run: cargo test --locked --lib --features cyrus-sasl
+      - run: cargo test --locked --lib --all-features
+      - run: cargo test --locked --doc --all-features
       - run: cargo doc --locked --no-deps --all-features
       - run: cargo package --locked --no-verify
+      - name: Test svnserve and GSSAPI
+        shell: bash
+        run: |
+          cargo build --locked --all-features --example sasl
+          interop=$(cargo test --locked --all-features --test interop_svnserve --no-run \
+            --message-format=json-render-diagnostics | jq -er 'select(.executable) | .executable')
+          docker run --rm --hostname svn.test --add-host svn.test:127.0.0.1 \
+            -v "$interop:/interop:ro" \
+            -v "$PWD/target/debug/examples/sasl:/sasl:ro" \
+            -v "$PWD/.github/scripts/gssapi.sh:/gssapi.sh:ro" \
+            -e DEBIAN_FRONTEND=noninteractive debian:trixie-slim bash -ec '
+              apt-get -qq update
+              apt-get -qq install -y --no-install-recommends subversion \
+                krb5-kdc krb5-admin-server krb5-user libsasl2-modules-gssapi-mit
+              SVN_INTEROP=1 /interop
+              exec setpriv --reuid=nobody --regid=nogroup --clear-groups bash /gssapi.sh
+            '
 
-  test:
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+  platforms:
+    if: github.event_name == 'push'
+    needs: linux
+    timeout-minutes: 15
     strategy:
-      fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust: 1.100.0
-            case: default
-            cargo_args: ""
-          - os: ubuntu-latest
-            rust: 1.100.0
-            case: no-default-features
-            cargo_args: "--no-default-features"
-          - os: ubuntu-latest
-            rust: 1.100.0
-            case: serde
-            cargo_args: "--features serde"
-          - os: ubuntu-latest
-            rust: 1.100.0
-            case: cyrus-sasl
-            cargo_args: "--features cyrus-sasl"
-          - os: ubuntu-latest
-            rust: 1.100.0
-            case: all-features
-            cargo_args: "--all-features"
-          - os: ubuntu-latest
-            rust: stable
-            case: stable
-            cargo_args: ""
-          - os: windows-latest
-            rust: 1.100.0
-            case: default
-            cargo_args: ""
-          - os: windows-latest
-            rust: 1.100.0
-            case: all-features
-            cargo_args: "--all-features"
-          - os: macos-latest
-            rust: 1.100.0
-            case: default
-            cargo_args: ""
-          - os: macos-latest
-            rust: 1.100.0
-            case: all-features
-            cargo_args: "--all-features"
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust toolchain
-        run: rustup toolchain install ${{ matrix.rust }} --profile minimal
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-${{ matrix.rust }}-${{ matrix.case }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ matrix.rust }}-
-            cargo-${{ runner.os }}-
-      - run: cargo test --locked ${{ matrix.cargo_args }}
-
-  interop:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-${{ runner.os }}-1.100.0-interop-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-1.100.0-
-            cargo-${{ runner.os }}-
-      - run: sudo apt-get update
-      - run: sudo apt-get install -y subversion
-      - run: SVN_INTEROP=1 cargo test --locked --all-features --test interop_svnserve -- --nocapture
+      - uses: actions/checkout@v7
+      - *cargo-cache
+      - run: cargo test --locked --lib --all-features

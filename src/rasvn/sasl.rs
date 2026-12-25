@@ -1,22 +1,19 @@
 #![allow(unsafe_code)]
 
 use crate::SvnError;
-use base64::Engine;
 use libloading::Library;
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::{CStr, CString};
+use std::num::NonZeroUsize;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
-pub(crate) const SASL_CONTINUE: c_int = 1;
-
 const SASL_OK: c_int = 0;
+const SASL_CONTINUE: c_int = 1;
 const SASL_INTERACT: c_int = 2;
 const SASL_FAIL: c_int = -1;
-const SASL_NOMEM: c_int = -2;
 const SASL_NOMECH: c_int = -4;
-const SASL_BADPARAM: c_int = -7;
 
 const SASL_SUCCESS_DATA: c_uint = 0x0004;
 
@@ -30,7 +27,6 @@ const SASL_CB_LIST_END: c_ulong = 0;
 const SASL_CB_AUTHNAME: c_ulong = 0x4002;
 const SASL_CB_PASS: c_ulong = 0x4004;
 
-const SASL_SERVICE: &str = "svn";
 const SASL_MAX_SSF: u32 = 256;
 const SASL_DEFAULT_MAX_BUFSIZE: u32 = 4096 * 4;
 
@@ -100,14 +96,7 @@ type SaslClientStep = unsafe extern "C" fn(
     clientout: *mut *const c_char,
     clientoutlen: *mut c_uint,
 ) -> c_int;
-type SaslEncode = unsafe extern "C" fn(
-    conn: *mut sasl_conn_t,
-    input: *const c_char,
-    inputlen: c_uint,
-    output: *mut *const c_char,
-    outputlen: *mut c_uint,
-) -> c_int;
-type SaslDecode = unsafe extern "C" fn(
+type SaslTransform = unsafe extern "C" fn(
     conn: *mut sasl_conn_t,
     input: *const c_char,
     inputlen: c_uint,
@@ -135,8 +124,8 @@ struct SaslApi {
     sasl_client_new: SaslClientNew,
     sasl_client_start: SaslClientStart,
     sasl_client_step: SaslClientStep,
-    sasl_encode: SaslEncode,
-    sasl_decode: SaslDecode,
+    sasl_encode: SaslTransform,
+    sasl_decode: SaslTransform,
     sasl_dispose: SaslDispose,
     sasl_getprop: SaslGetProp,
     sasl_setprop: SaslSetProp,
@@ -194,8 +183,8 @@ impl SaslApi {
         let sasl_client_start =
             unsafe { load_sym::<SaslClientStart>(&lib, b"sasl_client_start\0")? };
         let sasl_client_step = unsafe { load_sym::<SaslClientStep>(&lib, b"sasl_client_step\0")? };
-        let sasl_encode = unsafe { load_sym::<SaslEncode>(&lib, b"sasl_encode\0")? };
-        let sasl_decode = unsafe { load_sym::<SaslDecode>(&lib, b"sasl_decode\0")? };
+        let sasl_encode = unsafe { load_sym::<SaslTransform>(&lib, b"sasl_encode\0")? };
+        let sasl_decode = unsafe { load_sym::<SaslTransform>(&lib, b"sasl_decode\0")? };
         let sasl_dispose = unsafe { load_sym::<SaslDispose>(&lib, b"sasl_dispose\0")? };
         let sasl_getprop = unsafe { load_sym::<SaslGetProp>(&lib, b"sasl_getprop\0")? };
         let sasl_setprop = unsafe { load_sym::<SaslSetProp>(&lib, b"sasl_setprop\0")? };
@@ -387,19 +376,28 @@ fn callback_proc_getsecret(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaslStatus {
+    Continue,
+    Complete,
+}
+
+pub(super) trait SaslSecurityLayer: Send {
+    fn max_outbuf(&self) -> NonZeroUsize;
+    fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError>;
+    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError>;
+}
+
 /// Client-side Cyrus SASL context used for authentication and (optionally) a
 /// negotiated SASL security layer.
 pub(crate) struct CyrusSasl {
     api: &'static SaslApi,
     conn: *mut sasl_conn_t,
-    _service: CString,
     _hostname: CString,
     _local_addrport: Option<CString>,
     _remote_addrport: Option<CString>,
-    _external_auth: Option<CString>,
     _creds: Box<Credentials>,
     _callbacks: Box<[sasl_callback_t; 3]>,
-    max_outbuf: u32,
 }
 
 unsafe impl Send for CyrusSasl {}
@@ -415,8 +413,6 @@ impl CyrusSasl {
     ) -> Result<Self, SvnError> {
         let api = sasl_api()?;
 
-        let service = CString::new(SASL_SERVICE)
-            .map_err(|_| SvnError::Protocol("SASL service contains NUL byte".into()))?;
         let hostname = CString::new(hostname)
             .map_err(|_| SvnError::Protocol("SASL hostname contains NUL byte".into()))?;
         let local_addrport = local_addrport
@@ -452,7 +448,7 @@ impl CyrusSasl {
         let ipremoteport = remote_addrport.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         let rc = unsafe {
             (api.sasl_client_new)(
-                service.as_ptr(),
+                c"svn".as_ptr(),
                 hostname.as_ptr(),
                 iplocalport,
                 ipremoteport,
@@ -465,18 +461,21 @@ impl CyrusSasl {
             return Err(SvnError::AuthUnavailable);
         }
 
-        let mut external_auth = None;
+        // Own the connection before setting properties so Drop also runs on error.
+        let client = Self {
+            api,
+            conn,
+            _hostname: hostname,
+            _local_addrport: local_addrport,
+            _remote_addrport: remote_addrport,
+            _creds: creds,
+            _callbacks: callbacks,
+        };
         if tunneled {
-            let value = CString::new(" ").map_err(|_| {
-                SvnError::Protocol("SASL external auth value contains NUL byte".into())
-            })?;
-            let rc = unsafe {
-                (api.sasl_setprop)(conn, SASL_AUTH_EXTERNAL, value.as_ptr().cast::<c_void>())
-            };
+            let rc = unsafe { (api.sasl_setprop)(conn, SASL_AUTH_EXTERNAL, c" ".as_ptr().cast()) };
             if rc != SASL_OK {
                 return Err(SvnError::AuthFailed(api.error_string(rc, Some(conn))));
             }
-            external_auth = Some(value);
         }
 
         let secprops = sasl_security_properties_t {
@@ -498,34 +497,44 @@ impl CyrusSasl {
             return Err(SvnError::AuthFailed(api.error_string(rc, Some(conn))));
         }
 
-        let max_outbuf = get_prop_u32(api, conn, SASL_MAXOUTBUF)?.unwrap_or(0);
+        Ok(client)
+    }
 
-        Ok(Self {
-            api,
-            conn,
-            _service: service,
-            _hostname: hostname,
-            _local_addrport: local_addrport,
-            _remote_addrport: remote_addrport,
-            _external_auth: external_auth,
-            _creds: creds,
-            _callbacks: callbacks,
+    pub(super) fn into_security_layer(
+        self,
+    ) -> Result<Option<Box<dyn SaslSecurityLayer>>, SvnError> {
+        if self.property(SASL_SSF)? == 0 {
+            return Ok(None);
+        }
+        // The mechanism establishes the outgoing limit during negotiation.
+        let max_outbuf = NonZeroUsize::new(self.property(SASL_MAXOUTBUF)? as usize)
+            .ok_or_else(|| SvnError::Protocol("zero SASL output buffer limit".into()))?;
+        Ok(Some(Box::new(CyrusSecurityLayer {
+            client: self,
             max_outbuf,
-        })
+        })))
     }
 
-    pub(crate) fn max_outbuf(&self) -> u32 {
-        self.max_outbuf
+    fn property(&self, prop: c_int) -> Result<u32, SvnError> {
+        let mut value: *const c_void = ptr::null();
+        let rc = unsafe { (self.api.sasl_getprop)(self.conn, prop, &mut value) };
+        if rc != SASL_OK {
+            return Err(SvnError::Protocol(
+                self.api.error_string(rc, Some(self.conn)),
+            ));
+        }
+        // SASL_SSF and SASL_MAXOUTBUF both return pointers to unsigned ints.
+        unsafe { value.cast::<c_uint>().as_ref() }
+            .copied()
+            .ok_or_else(|| SvnError::Protocol(format!("missing SASL property {prop}")))
     }
 
-    pub(crate) fn ssf(&self) -> Result<u32, SvnError> {
-        get_prop_u32(self.api, self.conn, SASL_SSF).map(|v| v.unwrap_or(0))
-    }
-
-    pub(crate) fn client_start(
+    pub(super) fn client_start(
         &mut self,
-        mechlist: &CStr,
-    ) -> Result<(String, Option<Vec<u8>>, c_int), SvnError> {
+        mechs: &[String],
+    ) -> Result<(String, Option<Vec<u8>>, SaslStatus), SvnError> {
+        let mechlist = CString::new(mechs.join(" "))
+            .map_err(|_| SvnError::Protocol("SASL mechanism contains NUL byte".into()))?;
         let mut interact: *mut sasl_interact_t = ptr::null_mut();
         let mut out: *const c_char = ptr::null();
         let mut outlen: c_uint = 0;
@@ -541,16 +550,16 @@ impl CyrusSasl {
                 &mut mech,
             )
         };
-        match rc {
-            SASL_OK | SASL_CONTINUE => {}
+        let status = match rc {
+            SASL_OK => SaslStatus::Complete,
+            SASL_CONTINUE => SaslStatus::Continue,
             SASL_NOMECH | SASL_INTERACT => return Err(SvnError::AuthUnavailable),
-            SASL_BADPARAM | SASL_NOMEM => {
+            _ => {
                 return Err(SvnError::AuthFailed(
                     self.api.error_string(rc, Some(self.conn)),
                 ));
             }
-            _ => return Err(SvnError::AuthUnavailable),
-        }
+        };
 
         if mech.is_null() {
             return Err(SvnError::Protocol(
@@ -560,23 +569,21 @@ impl CyrusSasl {
         let mech = unsafe { CStr::from_ptr(mech) }
             .to_string_lossy()
             .into_owned();
-        let initial = if outlen > 0 {
-            let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), outlen as usize) };
-            Some(bytes.to_vec())
-        } else {
+        let initial = if outlen == 0 {
             None
+        } else {
+            Some(unsafe { copy_output(out, outlen) }?)
         };
-
-        Ok((mech, initial, rc))
+        Ok((mech, initial, status))
     }
 
-    pub(crate) fn client_step(
+    pub(super) fn client_step(
         &mut self,
-        server_in: &[u8],
-    ) -> Result<(Option<Vec<u8>>, c_int), SvnError> {
-        let mut server_buf = Vec::with_capacity(server_in.len() + 1);
-        server_buf.extend_from_slice(server_in);
-        server_buf.push(0);
+        mut token: Vec<u8>,
+    ) -> Result<(Vec<u8>, SaslStatus), SvnError> {
+        let len = sasl_len(&token)?;
+        // Cyrus requires a trailing NUL outside the counted, possibly binary token.
+        token.push(0);
 
         let mut interact: *mut sasl_interact_t = ptr::null_mut();
         let mut out: *const c_char = ptr::null();
@@ -585,70 +592,82 @@ impl CyrusSasl {
         let rc = unsafe {
             (self.api.sasl_client_step)(
                 self.conn,
-                server_buf.as_ptr().cast::<c_char>(),
-                server_in.len() as c_uint,
+                token.as_ptr().cast::<c_char>(),
+                len,
                 &mut interact,
                 &mut out,
                 &mut outlen,
             )
         };
-        if rc != SASL_OK && rc != SASL_CONTINUE {
-            return Err(SvnError::AuthFailed(
-                self.api.error_string(rc, Some(self.conn)),
-            ));
-        }
-
-        let out = if outlen > 0 {
-            let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), outlen as usize) };
-            Some(bytes.to_vec())
-        } else {
-            None
+        let status = match rc {
+            SASL_OK => SaslStatus::Complete,
+            SASL_CONTINUE => SaslStatus::Continue,
+            _ => {
+                return Err(SvnError::AuthFailed(
+                    self.api.error_string(rc, Some(self.conn)),
+                ));
+            }
         };
+        Ok((unsafe { copy_output(out, outlen) }?, status))
+    }
+}
 
-        Ok((out, rc))
+struct CyrusSecurityLayer {
+    client: CyrusSasl,
+    max_outbuf: NonZeroUsize,
+}
+
+impl SaslSecurityLayer for CyrusSecurityLayer {
+    fn max_outbuf(&self) -> NonZeroUsize {
+        self.max_outbuf
     }
 
-    pub(crate) fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
-        let mut out: *const c_char = ptr::null();
-        let mut outlen: c_uint = 0;
+    fn encode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
+        self.transform(self.client.api.sasl_encode, input)
+    }
+
+    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
+        self.transform(self.client.api.sasl_decode, input)
+    }
+}
+
+impl CyrusSecurityLayer {
+    fn transform(&mut self, transform: SaslTransform, input: &[u8]) -> Result<Vec<u8>, SvnError> {
+        let mut out = ptr::null();
+        let mut outlen = 0;
+        let len = sasl_len(input)?;
         let rc = unsafe {
-            (self.api.sasl_encode)(
-                self.conn,
-                input.as_ptr().cast::<c_char>(),
-                input.len() as c_uint,
+            transform(
+                self.client.conn,
+                input.as_ptr().cast(),
+                len,
                 &mut out,
                 &mut outlen,
             )
         };
         if rc != SASL_OK {
             return Err(SvnError::Protocol(
-                self.api.error_string(rc, Some(self.conn)),
+                self.client.api.error_string(rc, Some(self.client.conn)),
             ));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), outlen as usize) };
-        Ok(bytes.to_vec())
+        unsafe { copy_output(out, outlen) }
     }
+}
 
-    pub(crate) fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, SvnError> {
-        let mut out: *const c_char = ptr::null();
-        let mut outlen: c_uint = 0;
-        let rc = unsafe {
-            (self.api.sasl_decode)(
-                self.conn,
-                input.as_ptr().cast::<c_char>(),
-                input.len() as c_uint,
-                &mut out,
-                &mut outlen,
-            )
-        };
-        if rc != SASL_OK {
-            return Err(SvnError::Protocol(
-                self.api.error_string(rc, Some(self.conn)),
-            ));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(out.cast::<u8>(), outlen as usize) };
-        Ok(bytes.to_vec())
+fn sasl_len(bytes: &[u8]) -> Result<c_uint, SvnError> {
+    c_uint::try_from(bytes.len()).map_err(|_| SvnError::Protocol("SASL input too large".into()))
+}
+
+/// For nonempty results, Cyrus owns the output until the next call on this connection.
+unsafe fn copy_output(out: *const c_char, len: c_uint) -> Result<Vec<u8>, SvnError> {
+    // sasl_decode leaves the output pointer undefined when a frame is incomplete.
+    if len == 0 {
+        return Ok(Vec::new());
     }
+    if out.is_null() || len as usize > isize::MAX as usize {
+        return Err(SvnError::Protocol("invalid SASL output buffer".into()));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(out.cast::<u8>(), len as usize) }.to_vec())
 }
 
 impl Drop for CyrusSasl {
@@ -659,30 +678,16 @@ impl Drop for CyrusSasl {
     }
 }
 
-fn get_prop_u32(
-    api: &SaslApi,
-    conn: *mut sasl_conn_t,
-    prop: c_int,
-) -> Result<Option<u32>, SvnError> {
-    let mut value: *const c_void = ptr::null();
-    let rc = unsafe { (api.sasl_getprop)(conn, prop, &mut value) };
-    if rc != SASL_OK {
-        return Err(SvnError::Protocol(api.error_string(rc, Some(conn))));
-    }
-    if value.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(unsafe { *(value.cast::<u32>()) }))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn base64_encode(data: &[u8]) -> Vec<u8> {
-    base64::engine::general_purpose::STANDARD
-        .encode(data)
-        .into_bytes()
-}
-
-pub(crate) fn base64_decode(data: &[u8]) -> Result<Vec<u8>, SvnError> {
-    base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|_| SvnError::Protocol("invalid base64 SASL token".into()))
+    #[test]
+    fn empty_sasl_output_does_not_require_a_valid_pointer() {
+        assert!(matches!(unsafe { copy_output(ptr::null(), 0) }, Ok(bytes) if bytes.is_empty()));
+        assert!(matches!(
+            unsafe { copy_output(ptr::null(), 1) },
+            Err(SvnError::Protocol(_))
+        ));
+    }
 }
