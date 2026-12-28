@@ -92,7 +92,7 @@ fn encode_lz4_section(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_uint(data.len() as u64, &mut out);
 
-    let compressed = lz4_flex::compress(data);
+    let compressed = lz4_flex::block::compress(data);
     if compressed.len() >= data.len() {
         out.extend_from_slice(data);
     } else {

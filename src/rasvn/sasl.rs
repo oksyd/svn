@@ -223,14 +223,12 @@ impl SaslApi {
                 .to_string_lossy()
                 .into_owned()
         };
-        let detail_ptr = conn.map(|conn| unsafe { (self.sasl_errdetail)(conn) });
-        let detail = detail_ptr.filter(|ptr| !ptr.is_null()).map(|ptr| {
-            unsafe { CStr::from_ptr(ptr) }
-                .to_string_lossy()
-                .into_owned()
-        });
+        let detail = conn
+            .map(|conn| unsafe { (self.sasl_errdetail)(conn) })
+            .filter(|ptr| !ptr.is_null())
+            .map(|ptr| unsafe { CStr::from_ptr(ptr) });
         match detail {
-            Some(detail) if !detail.is_empty() => format!("{err}: {detail}"),
+            Some(detail) if !detail.is_empty() => format!("{err}: {}", detail.display()),
             _ => err,
         }
     }

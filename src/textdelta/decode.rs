@@ -363,7 +363,7 @@ fn decode_lz4_section(wire: &[u8], limit: usize) -> Result<Vec<u8>, SvnError> {
         return Ok(data.to_vec());
     }
 
-    let out = lz4_flex::decompress(data, orig_len)
+    let out = lz4_flex::block::decompress(data, orig_len)
         .map_err(|err| SvnError::Protocol(format!("svndiff lz4 decode failed: {err}")))?;
     if out.len() != orig_len {
         return Err(SvnError::Protocol(

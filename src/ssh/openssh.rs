@@ -450,29 +450,19 @@ fn is_line_continued(line: &str) -> bool {
 
 fn parse_config_line_tokens(line: &str) -> Option<(String, Vec<String>)> {
     let mut tokens = tokenize_ssh_config_line(line);
-    if tokens.is_empty() {
-        return None;
-    }
+    let mut key = tokens.try_remove(0)?;
 
-    if tokens.len() >= 3 && tokens[1] == "=" {
-        let key = tokens.remove(0);
+    if tokens.len() >= 2 && tokens[0] == "=" {
         tokens.remove(0);
-        return Some((key, tokens));
-    }
-
-    if let Some((key, value)) = tokens[0].split_once('=')
-        && !key.is_empty()
+    } else if let Some((name, value)) = key.split_once('=')
+        && !name.is_empty()
     {
-        let key = key.to_string();
-        let mut values = Vec::new();
         if !value.is_empty() {
-            values.push(value.to_string());
+            tokens.insert(0, value.to_owned());
         }
-        values.extend(tokens.into_iter().skip(1));
-        return Some((key, values));
+        key.truncate(name.len());
     }
 
-    let key = tokens.remove(0);
     Some((key, tokens))
 }
 

@@ -39,6 +39,17 @@ fn openssh_config_can_override_host_user_and_port() {
 }
 
 #[test]
+fn openssh_config_accepts_attached_and_separate_equals_signs() {
+    let cfg = OpenSshConfig::parse_str(
+        "# connection settings\n\nHost example.com\n  User=alice\n  Port = 2222\n  HostName= real.example.com\n",
+    );
+    let params = cfg.query("example.com");
+    assert_eq!(params.user.as_deref(), Some("alice"));
+    assert_eq!(params.port, Some(2222));
+    assert_eq!(params.host_name.as_deref(), Some("real.example.com"));
+}
+
+#[test]
 fn openssh_config_does_not_override_explicit_url_port() {
     let cfg = OpenSshConfig::parse_str("Host example.com\n  Port 2222\n");
     let params = cfg.query("example.com");

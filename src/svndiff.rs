@@ -64,7 +64,7 @@ pub(crate) fn encode_insertion_window(
             compress_zlib(&instructions, zlib_level)?,
             compress_zlib(new_data, zlib_level)?,
         ),
-        SvndiffVersion::V2 => (compress_lz4(&instructions)?, compress_lz4(new_data)?),
+        SvndiffVersion::V2 => (compress_lz4(&instructions), compress_lz4(new_data)),
     };
 
     encode_uint(0, out); // sview_offset
@@ -128,17 +128,17 @@ fn compress_zlib(data: &[u8], zlib_level: u32) -> Result<Vec<u8>, SvnError> {
     Ok(out)
 }
 
-fn compress_lz4(data: &[u8]) -> Result<Vec<u8>, SvnError> {
+fn compress_lz4(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_uint(data.len() as u64, &mut out);
 
-    let compressed = lz4_flex::compress(data);
+    let compressed = lz4_flex::block::compress(data);
     if compressed.len() >= data.len() {
         out.extend_from_slice(data);
     } else {
         out.extend_from_slice(&compressed);
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -179,7 +179,7 @@ mod tests {
         if rest.len() == orig_len {
             return rest.to_vec();
         }
-        lz4_flex::decompress(rest, orig_len).unwrap()
+        lz4_flex::block::decompress(rest, orig_len).unwrap()
     }
 
     fn split_single_window(encoded: &[u8]) -> (u64, u64, u64, Vec<u8>, Vec<u8>) {

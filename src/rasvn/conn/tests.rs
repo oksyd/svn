@@ -285,7 +285,8 @@ fn read_item_roundtrips_encoded_values() {
         let (mut conn, mut server) = connected_conn(None, None).await;
         let item = SvnItem::List(vec![
             SvnItem::Word("word".to_string()),
-            SvnItem::Number(22),
+            SvnItem::Number(0),
+            SvnItem::Number(u64::MAX),
             SvnItem::Bool(true),
             SvnItem::String(b"bytes".to_vec()),
             SvnItem::List(vec![SvnItem::Word("nested".to_string())]),

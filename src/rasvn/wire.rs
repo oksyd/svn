@@ -1,5 +1,7 @@
 //! Encoding for the `ra_svn` wire protocol.
 
+use std::fmt::NumBuffer;
+
 use super::SvnItem;
 
 pub(crate) struct WireEncoder<'a> {
@@ -40,8 +42,7 @@ impl<'a> WireEncoder<'a> {
     }
 
     pub(crate) fn number(&mut self, n: u64) {
-        encode_decimal_u64(n, self.out);
-        self.end_item();
+        self.word(n.format_into(&mut NumBuffer::default()));
     }
 
     pub(crate) fn bool(&mut self, b: bool) {
@@ -49,7 +50,9 @@ impl<'a> WireEncoder<'a> {
     }
 
     pub(crate) fn string_bytes(&mut self, bytes: &[u8]) {
-        encode_decimal_u64(bytes.len() as u64, self.out);
+        let mut buf = NumBuffer::default();
+        self.out
+            .extend_from_slice(bytes.len().format_into(&mut buf).as_bytes());
         self.out.push(b':');
         self.out.extend_from_slice(bytes);
         self.end_item();
@@ -69,22 +72,6 @@ impl<'a> WireEncoder<'a> {
         self.out.push(b')');
         self.end_item();
     }
-}
-
-fn encode_decimal_u64(mut n: u64, out: &mut Vec<u8>) {
-    if n == 0 {
-        out.push(b'0');
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    while n > 0 {
-        let digit = (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-        buf[i] = b'0' + digit;
-    }
-    out.extend_from_slice(&buf[i..]);
 }
 
 pub(crate) fn encode_command_item(command: &str, params: &SvnItem, out: &mut Vec<u8>) {

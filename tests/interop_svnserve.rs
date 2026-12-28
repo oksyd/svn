@@ -571,29 +571,25 @@ fn interop_svnserve_write_lock_unlock_and_commit_smoke() {
             b"text/plain"
         );
 
-        let builder = CommitBuilder::new()
-            .with_base_rev(info.new_rev)
-            .with_svndiff(SvndiffMode::Auto)
-            .put_file("trunk/hello.txt", b"hello from svn-rs\n".to_vec());
-
-        let info = session
-            .commit_with_builder(&CommitOptions::new("edit file contents"), &builder)
-            .await
-            .unwrap();
-        assert_eq!(info.new_rev, head + 2);
-
-        let mut out = VecWriter::new();
-        session
-            .get_file(
-                "trunk/hello.txt",
-                info.new_rev,
-                false,
-                &mut out,
-                1024 * 1024,
-            )
-            .await
-            .unwrap();
-        assert_eq!(out.buf, b"hello from svn-rs\n");
+        // Use compressible contents large enough to exercise both codecs.
+        let mut rev = info.new_rev;
+        for (mode, line) in [(SvndiffMode::V1, "zlib\n"), (SvndiffMode::V2, "lz4\n")] {
+            let contents = line.repeat(4096).into_bytes();
+            let builder = CommitBuilder::new()
+                .with_base_rev(rev)
+                .with_svndiff(mode)
+                .put_file("trunk/hello.txt", contents.clone());
+            let info = session
+                .commit_with_builder(&CommitOptions::new("edit file contents"), &builder)
+                .await
+                .unwrap();
+            assert_eq!(info.new_rev, rev + 1);
+            rev = info.new_rev;
+            assert_eq!(
+                read_file(&mut session, "trunk/hello.txt", rev).await,
+                contents
+            );
+        }
     });
 }
 
