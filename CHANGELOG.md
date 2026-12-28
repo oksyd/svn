@@ -4,6 +4,10 @@
 
 - Remove RFC 2045 linebreaks from base64 SASL responses
 - Correct SASL negotiation
+
+### ⚙️ Miscellaneous Tasks
+
+- Release svn version 0.1.18
 ## [0.1.17] - 2026-11-13
 
 ### ⚙️ Miscellaneous Tasks
