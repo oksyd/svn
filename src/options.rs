@@ -173,6 +173,56 @@ impl ListOptions {
     }
 }
 
+/// Options for a fresh, property-aware directory export.
+///
+/// By default, files honor `svn:keywords` and `svn:eol-style`. External
+/// definitions are only followed when explicitly enabled. For raw repository
+/// bytes, use [`crate::RaSvnSession::export_to_dir`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Directory relative to the session URL. Use `""` for the session root.
+    pub target: String,
+    /// Revision to export. Defaults to HEAD.
+    pub rev: Option<u64>,
+    /// Depth of the main export.
+    pub depth: Depth,
+    /// Convert line endings according to `svn:eol-style`.
+    pub translate_eol: bool,
+    /// Expand `svn:keywords` using the last change metadata and UTC dates.
+    pub expand_keywords: bool,
+    /// Fetch same-repository file and directory externals recursively.
+    pub include_externals: bool,
+}
+
+impl ExportOptions {
+    /// Creates options with property translation enabled and externals disabled.
+    pub fn new(target: impl Into<String>, depth: Depth) -> Self {
+        Self {
+            target: target.into(),
+            rev: None,
+            depth,
+            translate_eol: true,
+            expand_keywords: true,
+            include_externals: false,
+        }
+    }
+
+    /// Selects a revision for the main tree.
+    #[must_use]
+    pub fn with_rev(mut self, rev: u64) -> Self {
+        self.rev = Some(rev);
+        self
+    }
+
+    /// Follows file and directory externals within this repository.
+    #[must_use]
+    pub fn with_externals(mut self) -> Self {
+        self.include_externals = true;
+        self
+    }
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Options for [`crate::RaSvnSession::update`].

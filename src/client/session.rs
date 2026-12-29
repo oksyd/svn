@@ -1,6 +1,10 @@
 use super::*;
 
 impl RaSvnSession {
+    pub(crate) fn can_reconnect(&self) -> bool {
+        self.allow_reconnect
+    }
+
     /// Returns the [`RaSvnClient`] configuration used to create this session.
     pub fn client(&self) -> &RaSvnClient {
         &self.client
@@ -122,6 +126,26 @@ impl RaSvnSession {
             self.reconnect().await?;
         }
         Ok(())
+    }
+
+    // Streamed replies end with a separate status. After an interrupted
+    // stream the next command must not consume a leftover item as its status.
+    pub(super) async fn with_stream_retry<T, F>(
+        &mut self,
+        op: &'static str,
+        f: F,
+    ) -> Result<T, SvnError>
+    where
+        F: for<'a> FnMut(
+            &'a mut RaSvnConnection,
+        ) -> Pin<Box<dyn Future<Output = Result<T, SvnError>> + Send + 'a>>,
+        F: Send,
+    {
+        let result = self.with_retry(op, f).await;
+        if result.as_ref().is_err_and(should_drop_connection) {
+            self.conn = None;
+        }
+        result
     }
 
     pub(super) async fn with_retry<T, F>(

@@ -288,7 +288,7 @@ fn recorder_tracks_chunks_and_checksums() {
             path: "trunk/hello.txt".to_string(),
             dir_token: "d1".to_string(),
             file_token: "f1".to_string(),
-            rev: 1,
+            rev: Some(1),
         },
     )
     .unwrap();
@@ -343,7 +343,7 @@ fn recorder_does_not_apply_stale_checksum_when_file_token_is_reused() {
             path: "trunk/old.txt".to_string(),
             dir_token: "d1".to_string(),
             file_token: "f1".to_string(),
-            rev: 1,
+            rev: Some(1),
         },
     )
     .unwrap();
@@ -385,7 +385,7 @@ fn recorder_does_not_apply_stale_checksum_when_file_token_is_reused() {
             path: "trunk/new.txt".to_string(),
             dir_token: "d1".to_string(),
             file_token: "f1".to_string(),
-            rev: 2,
+            rev: Some(2),
         },
     )
     .unwrap();
@@ -431,7 +431,7 @@ fn recorder_rejects_close_edit_with_unclosed_file() {
             path: "trunk/hello.txt".to_string(),
             dir_token: "d1".to_string(),
             file_token: "f1".to_string(),
-            rev: 1,
+            rev: Some(1),
         },
     )
     .unwrap();
@@ -451,7 +451,7 @@ fn recorder_clears_pending_state_on_abort_edit() {
             path: "trunk/hello.txt".to_string(),
             dir_token: "d1".to_string(),
             file_token: "f1".to_string(),
-            rev: 1,
+            rev: Some(1),
         },
     )
     .unwrap();

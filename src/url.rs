@@ -173,6 +173,36 @@ impl SvnUrl {
     }
 }
 
+/// Appends a decoded repository path to an already escaped session URL.
+pub(crate) fn join_url_path(base: &str, path: &str) -> String {
+    use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+
+    // Escape everything outside RFC 3986 pchar and path separators.
+    const ESCAPE: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'%')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'[')
+        .add(b'\\')
+        .add(b']')
+        .add(b'^')
+        .add(b'`')
+        .add(b'{')
+        .add(b'|')
+        .add(b'}');
+    let mut url = base.trim_end_matches('/').to_owned();
+    let path = path.trim_start_matches('/');
+    if !path.is_empty() {
+        url.push('/');
+        url.extend(utf8_percent_encode(path, ESCAPE));
+    }
+    url
+}
+
 fn parse_port(port_str: &str, input: &str) -> Result<u16, SvnError> {
     let port = port_str
         .parse::<u16>()
@@ -204,6 +234,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn joining_a_url_escapes_only_the_new_path() {
+        let base = "svn://host/project%20a/trunk/";
+        assert_eq!(
+            join_url_path(base, "/lib/标 #1%.rs"),
+            "svn://host/project%20a/trunk/lib/%E6%A0%87%20%231%25.rs"
+        );
+        assert_eq!(join_url_path(base, ""), "svn://host/project%20a/trunk");
+    }
 
     #[test]
     fn svn_url_parse_rejects_unknown_schemes() {

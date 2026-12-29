@@ -1,39 +1,38 @@
-use std::collections::{BTreeMap, BTreeSet};
+use tokio::io::AsyncRead;
 
-use crate::path::{validate_rel_dir_path, validate_rel_path};
-use crate::svndiff::{SvndiffVersion, encode_fulltext_with_options};
-use crate::{Capability, EditorCommand, NodeKind, RaSvnSession, SvnError};
-
-use super::util::{
-    CopyKind, DirCreateMode, FileContentMode, SvndiffMode, TokenGen, dir_prefixes, parent_dir,
-    select_svndiff_version,
-};
+use super::CommitStreamBuilder;
+use super::util::{CopyKind, DirCreateMode, FileContentMode, SvndiffMode};
 
 mod build;
 mod plan;
 
+pub(super) use build::Step;
+pub(super) use plan::Content;
+
 /// A plan for committing in-memory file, directory, and property changes.
 ///
-/// Builder methods record changes locally. Submit the plan with
-/// [`RaSvnSession::commit_with_builder`]; it resolves repository state, generates
-/// editor commands and svndiff data, and performs one commit. Validation that
-/// depends on the repository happens during building/submission.
+/// Builder methods record changes locally. Submit them together using
+/// [`RaSvnSession::commit_with_builder`](crate::RaSvnSession::commit_with_builder).
+/// The session validates the plan before opening the commit editor and
+/// encodes file contents one window at a time.
 ///
-/// File contents and generated deltas are held in memory. For large uploads,
-/// use [`CommitStreamBuilder`](crate::CommitStreamBuilder). Set
+/// All paths, including copy sources, are relative to the current session URL.
+/// Provide unescaped paths. An empty directory source copies the session
+/// root. Edits inside a copied directory are based on the source tree at
+/// the requested revision and are committed atomically.
+///
+/// For large uploads, [`put_file_reader`](Self::put_file_reader) turns this plan
+/// into a [`CommitStreamBuilder`] without discarding earlier changes. Set
 /// [`with_base_rev`](Self::with_base_rev) to the revision on which your edit is
-/// based; otherwise building queries HEAD. The server can reject edits that
-/// conflict with newer changes.
-///
-/// See [`RaSvnSession::commit_with_builder`] for a complete example and failure
-/// semantics.
+/// based. The default is HEAD. The server can reject edits that conflict
+/// with newer changes.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug)]
 pub struct CommitBuilder {
     base_rev: Option<u64>,
     svndiff: SvndiffMode,
-    zlib_level: u32,
-    window_size: usize,
+    pub(super) zlib_level: u32,
+    pub(super) window_size: usize,
     changes: Vec<Change>,
 }
 
@@ -82,10 +81,10 @@ impl CommitBuilder {
         }
     }
 
-    /// Sets the base revision used for `open-root` and `open-file`.
+    /// Sets the base revision for this commit. Defaults to HEAD.
     ///
-    /// If not set, [`CommitBuilder::build_editor_commands`] will query the
-    /// server for `HEAD` via `get-latest-rev`.
+    /// Below a copied directory, file and directory edits use the copy's
+    /// source revision.
     pub fn with_base_rev(mut self, base_rev: u64) -> Self {
         self.base_rev = Some(base_rev);
         self
@@ -106,7 +105,7 @@ impl CommitBuilder {
         self
     }
 
-    /// Sets the maximum data size per svndiff window.
+    /// Sets the maximum data size per svndiff window. Defaults to 64 KiB.
     pub fn with_window_size(mut self, window_size: usize) -> Self {
         self.window_size = window_size;
         self
@@ -128,21 +127,47 @@ impl CommitBuilder {
 
     /// Adds or replaces the full contents of `path`.
     ///
-    /// If the path does not exist at `base_rev`, it will be added. If it exists
-    /// as a file, it will be replaced via a textdelta. Directory paths are
-    /// rejected.
+    /// Existing files receive a text delta. Missing files and their parent
+    /// directories are created. The target cannot be a directory.
     pub fn put_file(self, path: impl Into<String>, contents: impl Into<Vec<u8>>) -> Self {
         self.put_file_with_mode(path, contents, FileContentMode::AddOrReplace)
     }
 
-    /// Adds a new file and fails if `path` already exists at `base_rev`.
+    /// Adds a new file and fails if `path` already exists.
     pub fn add_file(self, path: impl Into<String>, contents: impl Into<Vec<u8>>) -> Self {
         self.put_file_with_mode(path, contents, FileContentMode::Add)
     }
 
-    /// Replaces an existing file and fails if `path` is missing at `base_rev`.
+    /// Replaces an existing file and fails if `path` is missing.
     pub fn replace_file(self, path: impl Into<String>, contents: impl Into<Vec<u8>>) -> Self {
         self.put_file_with_mode(path, contents, FileContentMode::Replace)
+    }
+
+    /// Streams a file addition or replacement alongside the changes recorded so far.
+    pub fn put_file_reader(
+        self,
+        path: impl Into<String>,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+    ) -> CommitStreamBuilder {
+        CommitStreamBuilder::from(self).put_file_reader(path, reader)
+    }
+
+    /// Streams a new file alongside the changes recorded so far.
+    pub fn add_file_reader(
+        self,
+        path: impl Into<String>,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+    ) -> CommitStreamBuilder {
+        CommitStreamBuilder::from(self).add_file_reader(path, reader)
+    }
+
+    /// Streams a replacement file alongside the changes recorded so far.
+    pub fn replace_file_reader(
+        self,
+        path: impl Into<String>,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+    ) -> CommitStreamBuilder {
+        CommitStreamBuilder::from(self).replace_file_reader(path, reader)
     }
 
     fn mkdir_with_mode(mut self, path: impl Into<String>, mode: DirCreateMode) -> Self {
@@ -155,12 +180,12 @@ impl CommitBuilder {
 
     /// Ensures `path` exists as a directory, creating parent directories as needed.
     ///
-    /// If the directory already exists at `base_rev`, this is a no-op.
+    /// If the directory already exists, this is a no-op.
     pub fn mkdir_p(self, path: impl Into<String>) -> Self {
         self.mkdir_with_mode(path, DirCreateMode::Ensure)
     }
 
-    /// Adds `path` as a new directory and fails if it already exists at `base_rev`.
+    /// Adds `path` as a new directory and fails if it already exists.
     ///
     /// Missing parent directories are created as needed.
     pub fn add_dir(self, path: impl Into<String>) -> Self {
@@ -191,7 +216,7 @@ impl CommitBuilder {
 
     /// Copies `from_path@base_rev` to `to_path`.
     ///
-    /// The source may be either a file or directory.
+    /// The source may be either a file or directory. Use `""` for the session root.
     pub fn copy(self, from_path: impl Into<String>, to_path: impl Into<String>) -> Self {
         self.copy_with_kind(from_path, None, to_path, CopyKind::Any)
     }
@@ -208,7 +233,9 @@ impl CommitBuilder {
 
     /// Copies a file from `from_path@base_rev` to `to_path`.
     ///
-    /// Fails if the source is not a file.
+    /// The source must be a file. To change the copy in the same commit,
+    /// call [`Self::replace_file`] or [`Self::replace_file_reader`] with the
+    /// destination path. The copy keeps the source history and properties.
     pub fn copy_file(self, from_path: impl Into<String>, to_path: impl Into<String>) -> Self {
         self.copy_with_kind(from_path, None, to_path, CopyKind::File)
     }
@@ -227,14 +254,24 @@ impl CommitBuilder {
 
     /// Copies a directory from `from_path@base_rev` to `to_path`.
     ///
-    /// Fails if the source is not a directory.
+    /// Use `""` for the session root. Fails if the source is not a directory.
     pub fn copy_dir(self, from_path: impl Into<String>, to_path: impl Into<String>) -> Self {
         self.copy_with_kind(from_path, None, to_path, CopyKind::Dir)
     }
 
     /// Copies a directory from `from_path@from_rev` to `to_path`.
     ///
-    /// Fails if the source is not a directory.
+    /// The source must be a directory. Use `""` for the session root.
+    /// You can change, add, or delete children under `to_path` in this commit.
+    ///
+    /// ```
+    /// use svn::CommitBuilder;
+    ///
+    /// let branch = CommitBuilder::new()
+    ///     .copy_dir_from_rev("trunk", 42, "branches/v1")
+    ///     .put_file("branches/v1/version", b"1.0")
+    ///     .delete("branches/v1/draft.txt");
+    /// ```
     pub fn copy_dir_from_rev(
         self,
         from_path: impl Into<String>,

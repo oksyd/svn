@@ -1,5 +1,5 @@
 use crate::svndiff::SvndiffVersion;
-use crate::{Capability, RaSvnSession};
+use crate::{Capability, RaSvnSession, SvnError};
 
 /// Svndiff version selection for [`super::CommitBuilder`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -57,38 +57,22 @@ impl TokenGen {
     }
 }
 
-pub(super) fn parent_dir(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, _)) => dir.to_string(),
-        None => String::new(),
-    }
-}
-
-pub(super) fn dir_prefixes(dir: &str) -> Vec<String> {
-    if dir.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for part in dir.split('/') {
-        if part.is_empty() {
-            continue;
+impl SvndiffMode {
+    pub(super) fn resolve(self, session: &RaSvnSession) -> Result<SvndiffVersion, SvnError> {
+        match self {
+            Self::Auto | Self::V2 if session.has_capability(Capability::AcceptsSvndiff2) => {
+                Ok(SvndiffVersion::V2)
+            }
+            Self::Auto | Self::V1 if session.has_capability(Capability::Svndiff1) => {
+                Ok(SvndiffVersion::V1)
+            }
+            Self::Auto | Self::V0 => Ok(SvndiffVersion::V0),
+            Self::V1 => Err(SvnError::Protocol(
+                "server does not support svndiff1".into(),
+            )),
+            Self::V2 => Err(SvnError::Protocol(
+                "server does not support svndiff2".into(),
+            )),
         }
-        if !current.is_empty() {
-            current.push('/');
-        }
-        current.push_str(part);
-        out.push(current.clone());
-    }
-    out
-}
-
-pub(super) fn select_svndiff_version(session: &RaSvnSession) -> SvndiffVersion {
-    if session.has_capability(Capability::AcceptsSvndiff2) {
-        SvndiffVersion::V2
-    } else if session.has_capability(Capability::Svndiff1) {
-        SvndiffVersion::V1
-    } else {
-        SvndiffVersion::V0
     }
 }

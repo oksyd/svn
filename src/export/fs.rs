@@ -1,11 +1,10 @@
-#[cfg(unix)]
-use super::shared::apply_executable_bit;
+use super::history::CopySource;
 use super::shared::{
-    ExportState, copy_file_no_symlink, create_dir_all_no_symlink, create_empty_file_no_symlink,
-    ensure_no_symlink_prefix, file_exists_no_symlink, is_symlink_like, verify_checksum,
-    verify_empty_checksum,
+    ExportState, create_dir_all_no_symlink, ensure_no_symlink_prefix, is_symlink_like,
+    prepare_delta,
 };
 use super::*;
+use tempfile::TempPath;
 
 /// Applies `update`/`switch`/`replay`-style editor drives to a filesystem directory.
 ///
@@ -21,9 +20,10 @@ use super::*;
 /// - Text deltas are applied to the current on-disk file as the base. For a
 ///   fresh export, use a report with `start_empty = true` so servers typically
 ///   send fulltext deltas.
-/// - Historical directory copies cannot be reconstructed from the local export
-///   tree and return an error. File copies require a server checksum; copies
-///   without a text delta also require the local source to match it.
+/// - Supply a [snapshot](Self::with_snapshot) for historical copies. Without
+///   one, directory copies fail and local file copies require matching server
+///   checksums. For automatic remote resolution, see
+///   [`TokioFsEditor::with_history_client`].
 /// - This editor uses blocking `std::fs` APIs. If you need async filesystem I/O,
 ///   see [`TokioFsEditor`].
 #[derive(Debug)]
@@ -39,6 +39,18 @@ impl FsEditor {
             state: ExportState::new(root),
             pending_files: HashMap::new(),
         }
+    }
+
+    /// Uses an immutable, raw export of the repository root at `revision`
+    /// to resolve copy sources, including the base of file deltas.
+    ///
+    /// Register one snapshot per revision needed by the edit. The snapshot
+    /// must be trusted, outside the destination and free of symlinks. Source
+    /// paths are always relative to this root, regardless of the strip prefix.
+    #[must_use]
+    pub fn with_snapshot(mut self, revision: u64, root: impl Into<PathBuf>) -> Self {
+        self.state.snapshots.insert(revision, root.into());
+        self
     }
 
     /// Returns the export root directory.
@@ -63,10 +75,6 @@ impl FsEditor {
         allow_empty: bool,
     ) -> Result<PathBuf, SvnError> {
         self.state.repo_path_to_fs(path, allow_empty)
-    }
-
-    fn new_tmp_path(&mut self, dest: &Path, token: &str) -> PathBuf {
-        self.state.new_tmp_path(dest, token)
     }
 }
 
@@ -93,13 +101,21 @@ impl EditorEventHandler for FsEditor {
                 ..
             } => {
                 self.state.ensure_dir_token(&parent_token)?;
-                if copy_from.is_some() {
-                    return Err(SvnError::Protocol(
-                        "historical directory copy is unsupported by the filesystem editor".into(),
-                    ));
-                }
                 let dir = self.repo_path_to_fs(&path, true)?;
-                create_dir_all_no_symlink(self.state.root(), &dir)?;
+                if let Some((source, rev)) = copy_from {
+                    let snapshot =
+                        self.state
+                            .snapshots
+                            .get(rev, &source, true)?
+                            .ok_or_else(|| {
+                                SvnError::Protocol(format!(
+                                    "missing directory copy source at r{rev}"
+                                ))
+                            })?;
+                    snapshot.copy_tree(self.root(), &dir)?;
+                } else {
+                    create_dir_all_no_symlink(self.state.root(), &dir)?;
+                }
                 self.state.open_dir(child_token, dir)?;
                 Ok(())
             }
@@ -163,13 +179,16 @@ impl EditorEventHandler for FsEditor {
                 if let Some(parent) = file_path.parent() {
                     create_dir_all_no_symlink(self.state.root(), parent)?;
                 }
-                let copy_from = match copy_from {
-                    Some((src_path, _src_rev)) => {
-                        let src = self.repo_path_to_fs(&src_path, false)?;
-                        ensure_no_symlink_prefix(self.state.root(), &src)?;
-                        Some(src)
-                    }
-                    None => None,
+                let copy_from = if let Some((source, rev)) = copy_from {
+                    Some(
+                        if let Some(snapshot) = self.state.snapshots.get(rev, &source, false)? {
+                            snapshot.stage_file(&file_path)?
+                        } else {
+                            CopySource::Local(self.repo_path_to_fs(&source, false)?)
+                        },
+                    )
+                } else {
+                    None
                 };
                 self.state
                     .track_file(file_token, file_path, copy_from, true)?;
@@ -193,59 +212,21 @@ impl EditorEventHandler for FsEditor {
                 file_token,
                 base_checksum,
             } => {
-                let dest = self.state.file_dest(&file_token)?;
-
-                ensure_no_symlink_prefix(self.state.root(), &dest)?;
-
-                match std::fs::symlink_metadata(&dest) {
-                    Ok(meta) if is_symlink_like(&meta) => {
-                        return Err(SvnError::InvalidPath(
-                            "refusing to apply textdelta to a symlink/reparse point".into(),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
+                let file = self.state.file(&file_token)?;
+                if self.pending_files.contains_key(&file_token) {
+                    return Err(SvnError::Protocol("duplicate apply-textdelta".into()));
                 }
-
-                let base = if self.state.file_copy_source(&file_token).is_some() {
-                    // A local path cannot stand in for the historical copy revision.
-                    None
-                } else {
-                    match File::open(&dest) {
-                        Ok(file) => Some(file),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(err) => return Err(err.into()),
-                    }
-                };
-                if let Some(expected) = base_checksum.as_deref() {
-                    if self.state.file_copy_source(&file_token).is_some() {
-                        return Err(SvnError::Protocol(
-                            "textdelta requires historical copy base".into(),
-                        ));
-                    }
-                    if base.is_some() {
-                        verify_checksum(&dest, expected)?;
-                    } else {
-                        verify_empty_checksum(expected)?;
-                    }
-                }
+                let expected = base_checksum.as_deref();
+                let (base, output) =
+                    prepare_delta(self.root(), &file.dest, file.base(expected), expected)?;
                 let applier = TextDeltaApplierFileSync::new(base)?;
-
-                let tmp = self.new_tmp_path(&dest, &file_token);
-                let out = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp)?;
-
+                let (out, tmp) = output.into_parts();
                 self.pending_files.insert(
                     file_token,
                     PendingFile {
-                        dest,
                         tmp,
                         out,
                         applier: Some(applier),
-                        delta_ended: false,
                     },
                 );
                 Ok(())
@@ -271,22 +252,13 @@ impl EditorEventHandler for FsEditor {
                     .take()
                     .ok_or_else(|| SvnError::Protocol("duplicate textdelta-end".into()))?;
                 applier.finish(&mut pending.out)?;
-                pending.delta_ended = true;
                 Ok(())
             }
             EditorEvent::ChangeFileProp {
                 file_token,
                 name,
                 value,
-            } => {
-                self.state.ensure_file_token(&file_token)?;
-                #[cfg(unix)]
-                if name == "svn:executable" {
-                    self.state.record_exec(&file_token, value.is_some());
-                }
-                let _ = (file_token, name, value);
-                Ok(())
-            }
+            } => self.state.change_file_prop(&file_token, &name, value),
             EditorEvent::ChangeDirProp { dir_token, .. } => {
                 self.state.ensure_dir_token(&dir_token)?;
                 Ok(())
@@ -295,82 +267,17 @@ impl EditorEventHandler for FsEditor {
                 file_token,
                 text_checksum,
             } => {
-                let dest = self.state.file_dest_if_known(&file_token);
-                if self.state.file_copy_source(&file_token).is_some() && text_checksum.is_none() {
-                    return Err(SvnError::Protocol("file copy requires checksum".into()));
-                }
-                let pending = self.pending_files.remove(&file_token);
-
-                if let Some(mut pending) = pending {
-                    ensure_no_symlink_prefix(self.state.root(), &pending.dest)?;
-
-                    if pending.applier.is_some() || !pending.delta_ended {
+                let file = self.state.take_file(&file_token)?;
+                let staged = if let Some(mut pending) = self.pending_files.remove(&file_token) {
+                    if pending.applier.is_some() {
                         return Err(SvnError::Protocol("close-file before textdelta-end".into()));
                     }
-
                     pending.out.flush()?;
-                    drop(pending.out);
-
-                    if let Some(expected) = text_checksum.as_deref()
-                        && let Err(err) = verify_checksum(&pending.tmp, expected)
-                    {
-                        let _ = std::fs::remove_file(&pending.tmp);
-                        return Err(err);
-                    }
-
-                    if file_exists_no_symlink(self.state.root(), &pending.dest)? {
-                        std::fs::remove_file(&pending.dest)?;
-                    }
-                    std::fs::rename(&pending.tmp, &pending.dest)?;
-
-                    #[cfg(unix)]
-                    if let Some(exec) = self.state.take_exec(&file_token) {
-                        apply_executable_bit(&pending.dest, exec)?;
-                    }
-                } else if let Some(dest) = dest {
-                    let added = self.state.file_was_added(&file_token);
-                    let copy_source = self.state.file_copy_source(&file_token).cloned();
-                    if let Some(src) = copy_source.as_ref() {
-                        let expected = text_checksum.as_deref().ok_or_else(|| {
-                            SvnError::Protocol("file copy requires checksum".into())
-                        })?;
-                        ensure_no_symlink_prefix(self.state.root(), src)?;
-                        verify_checksum(src, expected)?;
-                    }
-                    let copied = match copy_source.as_ref() {
-                        Some(src) => copy_file_no_symlink(self.state.root(), src, &dest)?,
-                        None => false,
-                    };
-
-                    if !copied {
-                        if added && copy_source.is_none() {
-                            if let Some(expected) = text_checksum.as_deref() {
-                                verify_empty_checksum(expected)?;
-                            }
-                            create_empty_file_no_symlink(self.state.root(), &dest)?;
-                        } else if !file_exists_no_symlink(self.state.root(), &dest)? {
-                            return Err(SvnError::Protocol(
-                                "close-file for missing file without textdelta".into(),
-                            ));
-                        }
-                    }
-
-                    if let Some(expected) = text_checksum.as_deref() {
-                        verify_checksum(&dest, expected)?;
-                    }
-
-                    #[cfg(unix)]
-                    if let Some(exec) = self.state.take_exec(&file_token) {
-                        apply_executable_bit(&dest, exec)?;
-                    }
+                    Some(pending.tmp)
                 } else {
-                    return Err(SvnError::Protocol(format!(
-                        "close-file for unknown token '{file_token}'"
-                    )));
-                }
-
-                self.state.clear_file(&file_token);
-                Ok(())
+                    None
+                };
+                file.install(self.root(), staged, text_checksum.as_deref())
             }
             EditorEvent::CloseEdit => {
                 if !self.pending_files.is_empty() {
@@ -382,9 +289,7 @@ impl EditorEventHandler for FsEditor {
                 Ok(())
             }
             EditorEvent::AbortEdit => {
-                for (_, pending) in self.pending_files.drain() {
-                    let _ = std::fs::remove_file(pending.tmp);
-                }
+                self.pending_files.clear();
                 self.state.reset();
                 Ok(())
             }
@@ -395,9 +300,7 @@ impl EditorEventHandler for FsEditor {
 
 #[derive(Debug)]
 struct PendingFile {
-    dest: PathBuf,
-    tmp: PathBuf,
+    tmp: TempPath,
     out: std::fs::File,
     applier: Option<TextDeltaApplierFileSync>,
-    delta_ended: bool,
 }

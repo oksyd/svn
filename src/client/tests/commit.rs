@@ -1,5 +1,40 @@
 use super::*;
 
+async fn expect_path(server: &mut tokio::net::TcpStream, path: &str, rev: u64, kind: &str) {
+    let expected = SvnItem::List(vec![
+        SvnItem::Word("check-path".into()),
+        SvnItem::List(vec![
+            SvnItem::String(path.as_bytes().to_vec()),
+            SvnItem::List(vec![SvnItem::Number(rev)]),
+        ]),
+    ]);
+    assert_eq!(read_line(server).await, encode_line(&expected));
+    write_item_line(server, &auth_request("realm")).await;
+    write_item_line(
+        server,
+        &SvnItem::List(vec![
+            SvnItem::Word("success".into()),
+            SvnItem::List(vec![SvnItem::Word(kind.into())]),
+        ]),
+    )
+    .await;
+}
+
+#[test]
+fn commit_futures_can_run_on_multithreaded_executors() {
+    fn assert_send(_: impl Future + Send) {}
+
+    run_async(async {
+        let (mut session, _server) = connected_session().await;
+        let options = CommitOptions::new("check Send");
+        let builder = crate::CommitBuilder::new().add_file("hello", b"hello");
+        assert_send(session.commit_with_builder(&options, &builder));
+        let streamed = builder.put_file_reader("world", &b"world"[..]);
+        assert_send(session.commit_with_stream_builder(&options, streamed));
+        assert_send(session.commit(&options, &[EditorCommand::CloseEdit]));
+    });
+}
+
 #[test]
 fn commit_builder_put_file_creates_missing_parent_dirs() {
     run_async(async {
@@ -7,25 +42,7 @@ fn commit_builder_put_file_creates_missing_parent_dirs() {
 
         let base_rev = 10u64;
         let server_task = tokio::spawn(async move {
-            for (path, kind) in [("a", "none"), ("a/b", "none"), ("a/b/c.txt", "none")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
-            }
+            expect_path(&mut server, "a", base_rev, "none").await;
         });
 
         let builder = crate::CommitBuilder::new()
@@ -58,25 +75,7 @@ fn commit_builder_preserves_space_only_directory_names() {
 
         let base_rev = 11u64;
         let server_task = tokio::spawn(async move {
-            for (path, kind) in [(" ", "none"), (" /file.txt", "none")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
-            }
+            expect_path(&mut server, " ", base_rev, "none").await;
         });
 
         let builder = crate::CommitBuilder::new()
@@ -105,23 +104,7 @@ fn commit_builder_delete_emits_delete_entry() {
         let base_rev = 5u64;
         let server_task = tokio::spawn(async move {
             for (path, kind) in [("trunk", "dir"), ("trunk/old.txt", "file")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -147,23 +130,7 @@ fn commit_builder_file_prop_emits_change_file_prop() {
         let base_rev = 7u64;
         let server_task = tokio::spawn(async move {
             for (path, kind) in [("trunk", "dir"), ("trunk/hello.txt", "file")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -190,23 +157,7 @@ fn commit_builder_add_file_rejects_existing_file() {
         let base_rev = 8u64;
         let server_task = tokio::spawn(async move {
             for (path, kind) in [("trunk", "dir"), ("trunk/new.txt", "file")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -233,23 +184,7 @@ fn commit_builder_replace_file_rejects_missing_file() {
         let base_rev = 9u64;
         let server_task = tokio::spawn(async move {
             for (path, kind) in [("trunk", "dir"), ("trunk/missing.txt", "none")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -276,23 +211,7 @@ fn commit_builder_add_dir_rejects_existing_dir() {
         let base_rev = 12u64;
         let server_task = tokio::spawn(async move {
             for (path, kind) in [("trunk", "dir"), ("trunk/newdir", "dir")] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -319,28 +238,8 @@ fn commit_builder_copy_file_emits_add_file_copy_from() {
         let base_rev = 3u64;
         let server_task = tokio::spawn(async move {
             // copy source kind lookup
-            for (path, kind) in [
-                ("trunk/a.txt", "file"),
-                ("branches", "none"),
-                ("branches/b.txt", "none"),
-            ] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+            for (path, kind) in [("trunk/a.txt", "file"), ("branches", "none")] {
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -370,28 +269,8 @@ fn commit_builder_copy_dir_emits_add_dir_copy_from() {
 
         let base_rev = 4u64;
         let server_task = tokio::spawn(async move {
-            for (path, kind) in [
-                ("trunk/srcdir", "dir"),
-                ("branches", "none"),
-                ("branches/copied", "none"),
-            ] {
-                let expected = SvnItem::List(vec![
-                    SvnItem::Word("check-path".to_string()),
-                    SvnItem::List(vec![
-                        SvnItem::String(path.as_bytes().to_vec()),
-                        SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                    ]),
-                ]);
-                assert_eq!(read_line(&mut server).await, encode_line(&expected));
-                write_item_line(&mut server, &auth_request("realm")).await;
-                write_item_line(
-                    &mut server,
-                    &SvnItem::List(vec![
-                        SvnItem::Word("success".to_string()),
-                        SvnItem::List(vec![SvnItem::Word(kind.to_string())]),
-                    ]),
-                )
-                .await;
+            for (path, kind) in [("trunk/srcdir", "dir"), ("branches", "none")] {
+                expect_path(&mut server, path, base_rev, kind).await;
             }
         });
 
@@ -421,23 +300,7 @@ fn commit_builder_copy_file_rejects_dir_source() {
 
         let base_rev = 4u64;
         let server_task = tokio::spawn(async move {
-            let expected = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"trunk/srcdir".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected));
-            write_item_line(&mut server, &auth_request("realm")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("dir".to_string())]),
-                ]),
-            )
-            .await;
+            expect_path(&mut server, "trunk/srcdir", base_rev, "dir").await;
         });
 
         let builder = crate::CommitBuilder::new()
@@ -462,23 +325,7 @@ fn commit_builder_copy_dir_rejects_file_source() {
 
         let base_rev = 4u64;
         let server_task = tokio::spawn(async move {
-            let expected = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"trunk/a.txt".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected));
-            write_item_line(&mut server, &auth_request("realm")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("file".to_string())]),
-                ]),
-            )
-            .await;
+            expect_path(&mut server, "trunk/a.txt", base_rev, "file").await;
         });
 
         let builder = crate::CommitBuilder::new()
@@ -497,76 +344,135 @@ fn commit_builder_copy_dir_rejects_file_source() {
 }
 
 #[test]
-fn commit_builder_rejects_edit_inside_copied_directory() {
+fn copy_session_root_is_allowed_but_moving_it_is_invalid() {
     run_async(async {
         let (mut session, mut server) = connected_session().await;
-
-        let base_rev = 3u64;
         let server_task = tokio::spawn(async move {
-            let expected = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"trunk/srcdir".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected));
-            write_item_line(&mut server, &auth_request("realm")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("dir".to_string())]),
-                ]),
-            )
-            .await;
+            expect_path(&mut server, "", 2, "dir").await;
+            expect_path(&mut server, "tag", 4, "none").await;
+            expect_path(&mut server, "file", 2, "file").await;
         });
-
-        let builder = crate::CommitBuilder::new()
-            .with_base_rev(base_rev)
-            .copy("trunk/srcdir", "branches/copied")
-            .put_file("branches/copied/file.txt", b"hello".to_vec());
-        let err = builder
-            .build_editor_commands(&mut session)
-            .await
-            .unwrap_err();
-
-        assert!(
-            matches!(err, SvnError::Protocol(message) if message.contains("inside copied directory"))
-        );
+        let changes = crate::CommitBuilder::new()
+            .with_base_rev(4)
+            .copy_dir_from_rev("", 2, "tag")
+            .delete("tag/file");
+        let commands = changes.build_editor_commands(&mut session).await.unwrap();
         server_task.await.unwrap();
+        assert!(matches!(
+            &commands[1],
+            EditorCommand::AddDir { path, copy_from: Some((url, 2)), .. }
+                if path == "tag" && url == "svn://example.com:3690/repo"
+        ));
+        assert!(matches!(
+            &commands[2],
+            EditorCommand::DeleteEntry { path, rev: 2, .. } if path == "tag/file"
+        ));
+        let invalid = crate::CommitBuilder::new()
+            .with_base_rev(4)
+            .move_dir("", "tag");
+        assert!(matches!(
+            invalid.build_editor_commands(&mut session).await,
+            Err(SvnError::InvalidPath(_))
+        ));
     });
 }
 
 #[test]
-fn commit_stream_builder_sends_svndiff_fulltext_from_reader() {
+fn copied_directory_edits_use_the_historical_source_tree() {
+    run_async(async {
+        let (mut session, mut server) = connected_session().await;
+        session.client.base_url = SvnUrl::parse("svn://example.com/repo/feature%20a").unwrap();
+        session.server_info = Some(ServerInfo {
+            server_caps: Vec::new(),
+            repository: crate::RepositoryInfo {
+                uuid: "repo".into(),
+                root_url: "svn://example.com:3690/repo".into(),
+                capabilities: Vec::new(),
+            },
+        });
+        let server_task = tokio::spawn(async move {
+            for (path, rev, kind) in [
+                ("old #1", 3, "dir"),
+                ("branch", 8, "none"),
+                ("old #1/dir", 3, "dir"),
+                ("old #1/dir/file.txt", 3, "file"),
+                ("old #1/new.txt", 3, "none"),
+                ("old #1/old.txt", 3, "file"),
+                ("branch.txt", 8, "none"),
+            ] {
+                expect_path(&mut server, path, rev, kind).await;
+            }
+        });
+
+        let builder = crate::CommitBuilder::new()
+            .with_base_rev(8)
+            .replace_file("branch/dir/file.txt", b"changed")
+            .copy_dir_from_rev("old #1", 3, "branch")
+            .set_dir_prop("branch/dir", "custom:dir", b"yes")
+            .add_file("branch/new.txt", b"new")
+            .delete("branch/old.txt")
+            .add_file("branch.txt", b"sibling");
+
+        let commands = builder.build_editor_commands(&mut session).await.unwrap();
+        server_task.await.unwrap();
+        assert!(matches!(
+            &commands[1],
+            EditorCommand::AddDir { path, copy_from: Some((url, 3)), .. }
+              if path == "branch" && url == "svn://example.com:3690/repo/feature%20a/old%20%231"
+        ));
+        assert!(matches!(
+            &commands[2],
+            EditorCommand::OpenDir { path, rev: 3, .. } if path == "branch/dir"
+        ));
+        assert!(
+            matches!(&commands[3], EditorCommand::ChangeDirProp { name, .. } if name == "custom:dir")
+        );
+        assert!(matches!(
+            &commands[4],
+            EditorCommand::OpenFile { path, rev: 3, .. } if path == "branch/dir/file.txt"
+        ));
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd, EditorCommand::DeleteEntry { path, rev: 3, .. } if path == "branch/old.txt"
+        )));
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd, EditorCommand::AddFile { path, copy_from: None, .. } if path == "branch/new.txt"
+        )));
+    });
+}
+
+#[test]
+fn mixed_commit_rejects_overlapping_content_changes_before_opening_an_editor() {
+    run_async(async {
+        let (mut session, _server) = connected_session().await;
+        let builder = crate::CommitBuilder::new()
+            .with_base_rev(1)
+            .add_file("dir/file", b"in memory")
+            .put_file_reader("dir/./file", &b"streamed"[..]);
+        let error = builder
+            .commit(&mut session, &CommitOptions::new("conflict"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SvnError::Protocol(msg) if msg.contains("multiple content actions"))
+        );
+    });
+}
+
+#[test]
+fn mixed_commit_sends_svndiff_windows_and_empty_files() {
     run_async(async {
         let (mut session, mut server) = connected_session().await;
 
         let base_rev = 1u64;
-        let contents = b"hello".to_vec();
-        let expected_svndiff =
-            encode_fulltext_with_options(SvndiffVersion::V0, &contents, 0, 64 * 1024).unwrap();
-
         let server_task = tokio::spawn(async move {
-            // check-path hello.txt -> none
-            let expected_check = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"hello.txt".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected_check));
-            write_item_line(&mut server, &auth_request("realm-1")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("none".to_string())]),
-                ]),
-            )
-            .await;
+            let files: [(&str, &str, &[&[u8]]); 3] = [
+                ("empty", "f1", &[b""]),
+                ("hello.txt", "f2", &[b"he", b"ll", b"o"]),
+                ("memory", "f3", &[b"12", b"34"]),
+            ];
+            for (path, _, _) in files {
+                expect_path(&mut server, path, base_rev, "none").await;
+            }
 
             // commit request
             let mut rev_props = PropertyList::new();
@@ -605,42 +511,50 @@ fn commit_stream_builder_sends_svndiff_fulltext_from_reader() {
                     token: "r".to_string(),
                 })
             );
-            assert_eq!(
-                read_line(&mut server).await,
-                encode_cmd(&EditorCommand::AddFile {
-                    path: "hello.txt".to_string(),
-                    dir_token: "r".to_string(),
-                    file_token: "f1".to_string(),
-                    copy_from: None,
-                })
-            );
-            assert_eq!(
-                read_line(&mut server).await,
-                encode_cmd(&EditorCommand::ApplyTextDelta {
-                    file_token: "f1".to_string(),
-                    base_checksum: None,
-                })
-            );
-            assert_eq!(
-                read_line(&mut server).await,
-                encode_cmd(&EditorCommand::TextDeltaChunk {
-                    file_token: "f1".to_string(),
-                    chunk: expected_svndiff,
-                })
-            );
-            assert_eq!(
-                read_line(&mut server).await,
-                encode_cmd(&EditorCommand::TextDeltaEnd {
-                    file_token: "f1".to_string(),
-                })
-            );
-            assert_eq!(
-                read_line(&mut server).await,
-                encode_cmd(&EditorCommand::CloseFile {
-                    file_token: "f1".to_string(),
-                    text_checksum: None,
-                })
-            );
+            for (path, token, windows) in files {
+                assert_eq!(
+                    read_line(&mut server).await,
+                    encode_cmd(&EditorCommand::AddFile {
+                        path: path.into(),
+                        dir_token: "r".into(),
+                        file_token: token.into(),
+                        copy_from: None,
+                    })
+                );
+                assert_eq!(
+                    read_line(&mut server).await,
+                    encode_cmd(&EditorCommand::ApplyTextDelta {
+                        file_token: token.into(),
+                        base_checksum: None,
+                    })
+                );
+                for (index, data) in windows.iter().enumerate() {
+                    let chunk =
+                        encode_fulltext_with_options(SvndiffVersion::V0, data, 0, 2).unwrap();
+                    // Only the first window of each file carries the svndiff header.
+                    let offset = if index == 0 { 0 } else { 4 };
+                    assert_eq!(
+                        read_line(&mut server).await,
+                        encode_cmd(&EditorCommand::TextDeltaChunk {
+                            file_token: token.into(),
+                            chunk: chunk[offset..].to_vec(),
+                        })
+                    );
+                }
+                assert_eq!(
+                    read_line(&mut server).await,
+                    encode_cmd(&EditorCommand::TextDeltaEnd {
+                        file_token: token.into(),
+                    })
+                );
+                assert_eq!(
+                    read_line(&mut server).await,
+                    encode_cmd(&EditorCommand::CloseFile {
+                        file_token: token.into(),
+                        text_checksum: None,
+                    })
+                );
+            }
             assert_eq!(
                 read_line(&mut server).await,
                 encode_cmd(&EditorCommand::CloseDir {
@@ -669,10 +583,13 @@ fn commit_stream_builder_sends_svndiff_fulltext_from_reader() {
             .await;
         });
 
-        let builder = crate::CommitStreamBuilder::new()
+        let builder = crate::CommitBuilder::new()
             .with_base_rev(base_rev)
             .with_zlib_level(0)
-            .put_file_reader("hello.txt", std::io::Cursor::new(contents));
+            .with_window_size(2)
+            .put_file_reader("hello.txt", &b"hello"[..])
+            .add_file("memory", b"1234")
+            .add_file_reader("empty", tokio::io::empty());
 
         let info = builder
             .commit(&mut session, &CommitOptions::new("msg"))
@@ -715,23 +632,8 @@ fn commit_stream_builder_add_file_rejects_existing_file_before_commit() {
 
         let base_rev = 4u64;
         let server_task = tokio::spawn(async move {
-            let expected_check = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"trunk/existing.txt".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected_check));
-            write_item_line(&mut server, &auth_request("realm")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("file".to_string())]),
-                ]),
-            )
-            .await;
+            expect_path(&mut server, "trunk", base_rev, "dir").await;
+            expect_path(&mut server, "trunk/existing.txt", base_rev, "file").await;
         });
 
         let builder = crate::CommitStreamBuilder::new()
@@ -759,23 +661,8 @@ fn commit_stream_builder_replace_file_rejects_missing_file_before_commit() {
 
         let base_rev = 4u64;
         let server_task = tokio::spawn(async move {
-            let expected_check = SvnItem::List(vec![
-                SvnItem::Word("check-path".to_string()),
-                SvnItem::List(vec![
-                    SvnItem::String(b"trunk/missing.txt".to_vec()),
-                    SvnItem::List(vec![SvnItem::Number(base_rev)]),
-                ]),
-            ]);
-            assert_eq!(read_line(&mut server).await, encode_line(&expected_check));
-            write_item_line(&mut server, &auth_request("realm")).await;
-            write_item_line(
-                &mut server,
-                &SvnItem::List(vec![
-                    SvnItem::Word("success".to_string()),
-                    SvnItem::List(vec![SvnItem::Word("none".to_string())]),
-                ]),
-            )
-            .await;
+            expect_path(&mut server, "trunk", base_rev, "dir").await;
+            expect_path(&mut server, "trunk/missing.txt", base_rev, "none").await;
         });
 
         let builder = crate::CommitStreamBuilder::new()

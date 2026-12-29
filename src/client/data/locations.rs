@@ -10,7 +10,7 @@ impl RaSvnSession {
     ) -> Result<Vec<LocationEntry>, SvnError> {
         let path = validate_rel_path(path)?;
         let revs = location_revs.to_vec();
-        self.with_retry("get-locations", move |conn| {
+        self.with_stream_retry("get-locations", move |conn| {
             let path = path.clone();
             let revs = revs.clone();
             Box::pin(async move {
@@ -57,7 +57,7 @@ impl RaSvnSession {
         end_rev: Option<u64>,
     ) -> Result<Vec<LocationSegment>, SvnError> {
         let path = validate_rel_path(path)?;
-        self.with_retry("get-location-segments", move |conn| {
+        self.with_stream_retry("get-location-segments", move |conn| {
             let path = path.clone();
             Box::pin(async move {
                 let peg_tuple = SvnItem::List(vec![SvnItem::Number(peg_rev)]);

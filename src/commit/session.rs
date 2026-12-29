@@ -5,8 +5,9 @@ use super::{CommitBuilder, CommitStreamBuilder};
 impl RaSvnSession {
     /// Submits the changes in `builder` as one repository commit.
     ///
-    /// Put/add/replace/delete paths are relative to the current session URL.
-    /// Returns [`CommitInfo`] with the new revision after server confirmation.
+    /// All paths are relative to the current session URL. File contents are
+    /// encoded and sent in windows. Returns [`CommitInfo`] with the new revision
+    /// after server confirmation.
     ///
     /// # Errors
     ///
@@ -37,8 +38,7 @@ impl RaSvnSession {
         options: &CommitOptions,
         builder: &CommitBuilder,
     ) -> Result<CommitInfo, SvnError> {
-        let commands = builder.build_editor_commands(self).await?;
-        self.commit(options, &commands).await
+        builder.submit(self, options, Vec::new()).await
     }
 
     /// Runs `commit`, streaming file contents from a [`CommitStreamBuilder`].

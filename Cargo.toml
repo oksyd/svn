@@ -32,20 +32,23 @@ base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hmac = { version = "0.13.0", default-features = false }
 flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
+jiff = { version = "1.1.1", default-features = false }
 libloading = { version = "0.9.1", default-features = false, optional = true }
 lz4_flex = { version = "1.0.1", default-features = false, features = ["alloc"] }
 md-5 = { version = "0.11.0", default-features = false }
+percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"], optional = true }
-serde = { version = "1.0.230", default-features = false, features = ["derive", "std"], optional = true }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"], optional = true }
+shlex = { version = "2.0.1", default-features = false }
 similar = { version = "3.3.0", default-features = false, features = ["text"] }
-thiserror = { version = "2.0.27", default-features = false, features = ["std"] }
+tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
+thiserror = { version = "2.0.27", default-features = false }
 tokio = { version = "1.55.1", default-features = false, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
-tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing = { version = "0.1.45", default-features = false }
 
 [dev-dependencies]
-criterion = "0.8.2"
-proptest = "1.12.0"
-tempfile = "3.27.0"
+criterion = { version = "0.8.2", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "bench"

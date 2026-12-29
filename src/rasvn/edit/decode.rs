@@ -1,4 +1,4 @@
-use crate::path::validate_rel_path;
+use crate::path::{validate_rel_dir_path, validate_rel_path};
 use crate::rasvn::parse::{parse_proplist, parse_server_error};
 use crate::raw::SvnItem;
 use crate::{EditorEvent, SvnError};
@@ -20,7 +20,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
             if params.len() < 2 {
                 return Err(SvnError::Protocol("open-root params too short".into()));
             }
-            let rev = opt_tuple_u64(&params[0]);
+            let rev = optional_revision(&params[0])?;
             let token = req_string(&params[1], "open-root token")?;
             Ok(EditorEvent::OpenRoot { rev, token })
         }
@@ -28,8 +28,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
             if params.len() < 3 {
                 return Err(SvnError::Protocol("delete-entry params too short".into()));
             }
-            let rev = opt_tuple_u64(&params[1])
-                .ok_or_else(|| SvnError::Protocol("delete-entry missing rev".into()))?;
+            let rev = optional_revision(&params[1])?;
             Ok(EditorEvent::DeleteEntry {
                 path: req_rel_path(&params[0], "delete-entry path")?,
                 rev,
@@ -45,7 +44,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
                 parent_token: req_string(&params[1], "add-dir parent token")?,
                 child_token: req_string(&params[2], "add-dir child token")?,
                 copy_from: match params.get(3) {
-                    Some(item) => opt_tuple_copyfrom(item)?,
+                    Some(item) => opt_tuple_copyfrom(item, validate_rel_dir_path)?,
                     None => None,
                 },
             })
@@ -54,8 +53,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
             if params.len() < 4 {
                 return Err(SvnError::Protocol("open-dir params too short".into()));
             }
-            let rev = opt_tuple_u64(&params[3])
-                .ok_or_else(|| SvnError::Protocol("open-dir missing rev".into()))?;
+            let rev = optional_revision(&params[3])?;
             Ok(EditorEvent::OpenDir {
                 path: req_rel_path(&params[0], "open-dir path")?,
                 parent_token: req_string(&params[1], "open-dir parent token")?,
@@ -100,7 +98,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
                 dir_token: req_string(&params[1], "add-file dir token")?,
                 file_token: req_string(&params[2], "add-file file token")?,
                 copy_from: match params.get(3) {
-                    Some(item) => opt_tuple_copyfrom(item)?,
+                    Some(item) => opt_tuple_copyfrom(item, validate_rel_path)?,
                     None => None,
                 },
             })
@@ -109,8 +107,7 @@ pub(super) fn parse_editor_event(cmd: &str, params: &[SvnItem]) -> Result<Editor
             if params.len() < 4 {
                 return Err(SvnError::Protocol("open-file params too short".into()));
             }
-            let rev = opt_tuple_u64(&params[3])
-                .ok_or_else(|| SvnError::Protocol("open-file missing rev".into()))?;
+            let rev = optional_revision(&params[3])?;
             Ok(EditorEvent::OpenFile {
                 path: req_rel_path(&params[0], "open-file path")?,
                 dir_token: req_string(&params[1], "open-file dir token")?,
@@ -203,14 +200,22 @@ fn req_bytes(item: &SvnItem, ctx: &str) -> Result<Vec<u8>, SvnError> {
         .ok_or_else(|| SvnError::Protocol(format!("{ctx} not a string")))
 }
 
-fn opt_tuple_u64(item: &SvnItem) -> Option<u64> {
-    match item {
-        SvnItem::List(items) => items.first().and_then(|item| item.as_u64()),
-        _ => item.as_u64(),
-    }
+fn optional_revision(item: &SvnItem) -> Result<Option<u64>, SvnError> {
+    let value = match item {
+        SvnItem::List(items) if items.is_empty() => return Ok(None),
+        SvnItem::List(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    value
+        .as_u64()
+        .map(Some)
+        .ok_or_else(|| SvnError::Protocol("invalid editor revision".into()))
 }
 
-fn opt_tuple_copyfrom(item: &SvnItem) -> Result<Option<(String, u64)>, SvnError> {
+fn opt_tuple_copyfrom(
+    item: &SvnItem,
+    validate: fn(&str) -> Result<String, SvnError>,
+) -> Result<Option<(String, u64)>, SvnError> {
     let items = item
         .as_list()
         .ok_or_else(|| SvnError::Protocol("copy-from not a tuple".into()))?;
@@ -228,7 +233,7 @@ fn opt_tuple_copyfrom(item: &SvnItem) -> Result<Option<(String, u64)>, SvnError>
     let rev = items[1]
         .as_u64()
         .ok_or_else(|| SvnError::Protocol("copy-from rev not a number".into()))?;
-    let path = validate_rel_path(&path)?;
+    let path = validate(&path)?;
     Ok(Some((path, rev)))
 }
 

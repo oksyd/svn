@@ -593,6 +593,67 @@ fn interop_svnserve_write_lock_unlock_and_commit_smoke() {
     });
 }
 
+async fn authenticated_session() -> (SvnserveFixture, RaSvnSession) {
+    let mut fixture = start_fixture();
+    fixture.wait_ready().await;
+    let url = SvnUrl::parse(&fixture.url()).unwrap();
+    let client = RaSvnClient::new(url, Some("alice".into()), Some("secret".into()));
+    (fixture, client.open_session().await.unwrap())
+}
+
+#[test]
+fn interop_copy_uses_the_current_session_url() {
+    if !interop_enabled() {
+        return;
+    }
+    run_async(|| async {
+        let (fixture, mut session) = authenticated_session().await;
+        let trunk = SvnUrl::parse(&format!("{}/trunk", fixture.url())).unwrap();
+        session.reparent(trunk).await.unwrap();
+        let changes = CommitBuilder::new().copy_file("hello.txt", "copied file.txt");
+        let info = session
+            .commit_with_builder(&CommitOptions::new("copy in trunk"), &changes)
+            .await
+            .unwrap();
+        let changes = CommitBuilder::new()
+            .with_base_rev(info.new_rev)
+            .copy_file("copied file.txt", "another.txt");
+        let info = session
+            .commit_with_builder(&CommitOptions::new("copy encoded path"), &changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_file(&mut session, "another.txt", info.new_rev).await,
+            b"hello\n"
+        );
+        let changes = CommitBuilder::new()
+            .copy_dir_from_rev("", 1, "tag")
+            .put_file("tag/版本 #1%.txt", b"tagged")
+            .add_file_reader("tag/empty", &b""[..]);
+        let info = session
+            .commit_with_stream_builder(&CommitOptions::new("copy session root"), changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_file(&mut session, "tag/hello.txt", info.new_rev).await,
+            b"hello\n"
+        );
+        assert_eq!(
+            read_file(&mut session, "tag/empty", info.new_rev).await,
+            b""
+        );
+        let changes = CommitBuilder::new().copy_file("tag/版本 #1%.txt", "version");
+        let info = session
+            .commit_with_builder(&CommitOptions::new("copy unicode path"), &changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_file(&mut session, "version", info.new_rev).await,
+            b"tagged"
+        );
+    });
+}
+
 #[test]
 fn interop_svnserve_commit_builder_operations() {
     if !interop_enabled() {
@@ -688,5 +749,368 @@ fn interop_svnserve_commit_builder_operations() {
             read_file(&mut session, "branches/trunk-moved/hello.txt", info.new_rev).await,
             b"hello\n"
         );
+    });
+}
+
+#[test]
+fn interop_copy_edit_and_replay_historical_sources() {
+    if !interop_enabled() {
+        return;
+    }
+    run_async(|| async {
+        let (_fixture, mut session) = authenticated_session().await;
+        let seed = CommitBuilder::new()
+            .put_file("trunk/sub/a", b"original\n")
+            .set_file_prop("trunk/sub/a", "test:copied", b"inherited")
+            .put_file("trunk/sub/old/deleted", b"deleted child\n")
+            .put_file("trunk/sub/b", b"remove\n")
+            .put_file("trunk/big", vec![b'x'; 4096]);
+        let old = session
+            .commit_with_builder(&CommitOptions::new("seed"), &seed)
+            .await
+            .unwrap()
+            .new_rev;
+        let newer = CommitBuilder::new()
+            .delete("trunk/sub")
+            .replace_file("trunk/hello.txt", b"newer\n");
+        let base = session
+            .commit_with_builder(&CommitOptions::new("advance"), &newer)
+            .await
+            .unwrap()
+            .new_rev;
+        let changes = svn::CommitStreamBuilder::new()
+            .with_base_rev(base)
+            .copy_dir_from_rev("trunk", old, "branch")
+            .copy_file_from_rev("trunk/hello.txt", old, "historical.txt")
+            .copy_file_from_rev("trunk/sub/a", old, "edited-copy.txt")
+            .replace_file_reader("edited-copy.txt", &b"new contents\n"[..])
+            .replace_file_reader("branch/sub/a", &b"edited\n"[..])
+            .set_file_prop("branch/sub/a", "test:key", b"value")
+            .delete("branch/sub/b")
+            .delete("branch/sub/old")
+            .add_dir("branch/new")
+            .put_file("branch/new/file", b"added\n")
+            .put_file("branch/bin", b"\0data");
+        let rev = session
+            .commit_with_stream_builder(&CommitOptions::new("branch and edit"), changes)
+            .await
+            .unwrap()
+            .new_rev;
+        assert_eq!(rev, base + 1);
+        assert_eq!(
+            read_file(&mut session, "branch/sub/a", rev).await,
+            b"edited\n"
+        );
+        assert_eq!(
+            read_file(&mut session, "branch/hello.txt", rev).await,
+            b"hello\n"
+        );
+        assert_eq!(
+            session.check_path("branch/sub/b", Some(rev)).await.unwrap(),
+            NodeKind::None
+        );
+        let props = session.proplist("branch/sub/a", Some(rev)).await.unwrap();
+        assert_eq!(props.unwrap()["test:key"], b"value");
+        let copied = session
+            .proplist("edited-copy.txt", Some(rev))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied["test:copied"], b"inherited");
+
+        let snapshot = tempfile::tempdir().unwrap();
+        let options = svn::ExportOptions::new("branch/sub", svn::Depth::Infinity).with_rev(rev);
+        session
+            .export_with_options(&options, snapshot.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(snapshot.path().join("a")).unwrap(),
+            b"edited\n"
+        );
+        let dest = tempfile::tempdir().unwrap();
+        let mut editor =
+            svn::TokioFsEditor::new(dest.path()).with_history_client(session.client().clone());
+        session
+            .replay_with_async_handler(&svn::ReplayOptions::new(rev), &mut editor)
+            .await
+            .unwrap();
+        for (path, expected) in [
+            ("branch/hello.txt", "hello\n"),
+            ("branch/sub/a", "edited\n"),
+            ("branch/new/file", "added\n"),
+            ("historical.txt", "hello\n"),
+            ("edited-copy.txt", "new contents\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(dest.path().join(path)).unwrap(),
+                expected
+            );
+        }
+        assert!(!dest.path().join("branch/sub/b").exists());
+        assert!(
+            session
+                .diff_unified("trunk/big", old, "branch/big", rev, 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let root_diff = session.diff_unified("", old, "", base, 100).await.unwrap();
+        assert!(
+            root_diff.contains("-deleted child") && root_diff.contains("+newer"),
+            "{root_diff}"
+        );
+        let file = session
+            .diff_unified("trunk/sub/a", old, "branch/sub/a", rev, 100)
+            .await
+            .unwrap();
+        assert!(
+            file.contains("-original") && file.contains("+edited"),
+            "{file}"
+        );
+        let diff = session
+            .diff_unified("trunk", old, "branch", rev, 100)
+            .await
+            .unwrap();
+        for part in [
+            "-original",
+            "+edited",
+            "-remove",
+            "-deleted child",
+            "+added",
+            "branch/bin",
+        ] {
+            assert!(diff.contains(part), "{diff}");
+        }
+        assert!(!diff.contains("big"), "{diff}");
+        let deleted = session
+            .diff_unified("trunk/sub", old, "trunk/sub", base, 100)
+            .await
+            .unwrap();
+        assert!(
+            deleted.contains("-deleted child") && deleted.contains("+++ /dev/null"),
+            "{deleted}"
+        );
+        let added = session
+            .diff_unified("branch/new", base, "branch/new", rev, 100)
+            .await
+            .unwrap();
+        assert!(
+            added.contains("+added") && added.contains("--- /dev/null"),
+            "{added}"
+        );
+        assert!(
+            session
+                .diff_unified("trunk/big", old, "branch/bin", rev, 100)
+                .await
+                .is_err()
+        );
+        assert_eq!(session.get_latest_rev().await.unwrap(), rev);
+    });
+}
+
+#[test]
+fn interop_blame_tracks_merge_source() {
+    if !interop_enabled() {
+        return;
+    }
+    run_async(|| async {
+        let (fixture, mut session) = authenticated_session().await;
+        let tmp = fixture._tmp.path();
+        let repo = file_url(&tmp.join("root/repo"));
+        let trunk = format!("{repo}/trunk");
+        let branch = format!("{repo}/branch");
+        run_checked("svn", &["copy", &trunk, &branch, "-m", "branch"], None);
+        run_checked("svn", &["checkout", &branch, "src"], Some(tmp));
+        std::fs::write(tmp.join("src/hello.txt"), b"hello\nsource\n").unwrap();
+        run_checked(
+            "svn",
+            &["commit", "--username", "bob", "-m", "source"],
+            Some(&tmp.join("src")),
+        );
+        run_checked("svn", &["checkout", &trunk, "dst"], Some(tmp));
+        run_checked(
+            "svn",
+            &["merge", "-c", "3", &branch, "."],
+            Some(&tmp.join("dst")),
+        );
+        run_checked(
+            "svn",
+            &["commit", "--username", "alice", "-m", "merge"],
+            Some(&tmp.join("dst")),
+        );
+        let lines = session
+            .blame_file_with_origins("trunk/hello.txt", Some(1), Some(4), 1024)
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].primary.rev, 1);
+        assert_eq!(lines[0].merged, None);
+        assert_eq!(lines[1].primary.rev, 4);
+        assert_eq!(lines[1].primary.author.as_deref(), Some("alice"));
+        let merged = lines[1].merged.as_ref().unwrap();
+        assert_eq!(merged.path, "branch/hello.txt");
+        assert_eq!(merged.rev, 3);
+        assert_eq!(merged.author.as_deref(), Some("bob"));
+        for (with_merges, expected) in [(true, 3), (false, 4)] {
+            let lines = session
+                .blame_file("trunk/hello.txt", Some(1), Some(4), with_merges, 1024)
+                .await
+                .unwrap();
+            assert_eq!(lines[1].rev, expected);
+        }
+        let revs = session
+            .get_file_revs_with_contents("trunk/hello.txt", Some(1), Some(4), true, 1024)
+            .await
+            .unwrap();
+        assert_eq!(revs.last().unwrap().contents, b"hello\nsource\n");
+    });
+}
+
+#[test]
+fn interop_export_properties_and_externals() {
+    if !interop_enabled() {
+        return;
+    }
+    run_async(|| async {
+        use svn::{Depth, ExportOptions, UpdateOptions};
+        let (fixture, mut session) = authenticated_session().await;
+        let template = b"$Rev$ $Author$ $URL$\n$Id$\n";
+        let seed = CommitBuilder::new()
+            .put_file("trunk/my file", template)
+            .set_file_prop("trunk/my file", "svn:keywords", b"Revision Author URL Id")
+            .set_file_prop("trunk/my file", "svn:eol-style", b"CRLF")
+            .put_file("vendor/readme", b"$Rev$\n")
+            .set_file_prop("vendor/readme", "svn:keywords", b"Rev")
+            .set_dir_prop("vendor", "svn:externals", b"^/trunk/hello.txt@1 nested\n")
+            .set_dir_prop(
+                "trunk",
+                "svn:externals",
+                b"-r1 ^/trunk/hello.txt old/hello\n../vendor deps\n^/vendor/readme \"file link\"\n",
+            );
+        let rev = session
+            .commit_with_builder(&CommitOptions::new("export properties"), &seed)
+            .await
+            .unwrap()
+            .new_rev;
+        let tmp = fixture._tmp.path();
+        session
+            .export_to_dir(
+                &UpdateOptions::new("trunk", Depth::Infinity),
+                tmp.join("raw"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(tmp.join("raw/my file")).unwrap(), template);
+        assert!(!tmp.join("raw/deps").exists());
+
+        let options = ExportOptions::new("trunk", Depth::Infinity)
+            .with_rev(rev)
+            .with_externals();
+        session
+            .export_with_options(&options, tmp.join("export"))
+            .await
+            .unwrap();
+        run_checked(
+            "svn",
+            &[
+                "export",
+                "--non-interactive",
+                "--no-auth-cache",
+                &format!("{}/trunk", fixture.url()),
+                "reference",
+            ],
+            Some(tmp),
+        );
+        for entry in [
+            "my file",
+            "hello.txt",
+            "deps/readme",
+            "deps/nested",
+            "old/hello",
+            "file link",
+        ] {
+            assert_eq!(
+                std::fs::read(tmp.join("export").join(entry)).unwrap(),
+                std::fs::read(tmp.join("reference").join(entry)).unwrap(),
+                "{entry}"
+            );
+        }
+        let text = std::fs::read_to_string(tmp.join("export/my file")).unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "$Rev: 2 $ $Author: alice $ $URL: {}/trunk/my%20file $\r\n$Id: my file 2 ",
+                fixture.url()
+            )),
+            "{text:?}"
+        );
+        assert!(text.ends_with("Z alice $\r\n"), "{text:?}");
+        for file in ["export/deps/nested", "export/old/hello"] {
+            assert_eq!(std::fs::read(tmp.join(file)).unwrap(), b"hello\n");
+        }
+        for file in ["export/deps/readme", "export/file link"] {
+            assert_eq!(std::fs::read(tmp.join(file)).unwrap(), b"$Rev: 2 $\n");
+        }
+        assert_eq!(session.client().base_url().url, fixture.url());
+
+        let trunk = SvnUrl::parse(&format!("{}/trunk", fixture.url())).unwrap();
+        session.reparent(trunk).await.unwrap();
+        let options = ExportOptions::new("", Depth::Infinity);
+        session
+            .export_with_options(&options, tmp.join("subdir"))
+            .await
+            .unwrap();
+        assert!(!tmp.join("subdir/deps").exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("subdir/my file")).unwrap(),
+            text
+        );
+    });
+}
+
+#[test]
+fn interop_externals_follow_renames_and_reject_conflicts() {
+    if !interop_enabled() {
+        return;
+    }
+    run_async(|| async {
+        use svn::{Depth, ExportOptions, SvnError};
+        let (fixture, mut session) = authenticated_session().await;
+        let tmp = fixture._tmp.path();
+        let options = ExportOptions::new("trunk", Depth::Infinity).with_externals();
+        let changes = CommitBuilder::new()
+            .move_file("trunk/hello.txt", "trunk/renamed.txt")
+            .set_dir_prop("trunk", "svn:externals", b"-r1 ^/trunk/renamed.txt@2 old\n");
+        session
+            .commit_with_builder(&CommitOptions::new("rename"), &changes)
+            .await
+            .unwrap();
+        session
+            .export_with_options(&options, tmp.join("renamed"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(tmp.join("renamed/old")).unwrap(), b"hello\n");
+        for (name, definition) in [
+            ("cycle", "^/trunk loop\n"),
+            ("collision", "^/trunk/hello.txt@1 renamed.txt\n"),
+            ("other-repo", "svn://localhost/unrelated item\n"),
+        ] {
+            let changes = CommitBuilder::new().set_dir_prop("trunk", "svn:externals", definition);
+            session
+                .commit_with_builder(&CommitOptions::new(name), &changes)
+                .await
+                .unwrap();
+            let err = session
+                .export_with_options(&options, tmp.join(name))
+                .await
+                .unwrap_err();
+            match name {
+                "cycle" => assert!(matches!(err, SvnError::InvalidPath(_))),
+                "collision" => assert!(
+                    matches!(err, SvnError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+                ),
+                _ => assert!(matches!(err, SvnError::InvalidUrl(_))),
+            }
+        }
     });
 }

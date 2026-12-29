@@ -2,6 +2,15 @@ use crate::SvnError;
 
 use std::borrow::Cow;
 
+/// Joins two already validated, repository-relative paths.
+pub(crate) fn join(root: &str, suffix: &str) -> String {
+    match (root, suffix) {
+        ("", _) => suffix.to_owned(),
+        (_, "") => root.to_owned(),
+        _ => format!("{root}/{suffix}"),
+    }
+}
+
 fn canonicalize_rel_path(path: &str, allow_empty: bool) -> Result<Cow<'_, str>, SvnError> {
     let raw = path;
 

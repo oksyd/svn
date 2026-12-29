@@ -46,7 +46,7 @@ impl RaSvnSession {
         let include_merged_revisions = options.include_merged_revisions;
         let revprops = options.revprops.clone();
 
-        self.with_retry("log", move |conn| {
+        self.with_stream_retry("log", move |conn| {
             let target_paths = target_paths.clone();
             let revprops = revprops.clone();
             Box::pin(async move {

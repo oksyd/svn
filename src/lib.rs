@@ -54,8 +54,10 @@
 //! | Read commit history | [`RaSvnSession::log_with_options`], [`LogOptions`] |
 //! | Process history incrementally | [`RaSvnSession::log_each`], [`RaSvnSession::log_each_retrying`] |
 //! | Read properties and file history | [`RaSvnSession::proplist`], [`RaSvnSession::get_file_revs_with_contents`] |
-//! | Produce a text diff or blame | [`RaSvnSession::diff_file_unified`], [`RaSvnSession::blame_file`] |
-//! | Export files to disk | [`RaSvnSession::export_to_dir`] |
+//! | Compare files or directory trees | [`RaSvnSession::diff_unified`] |
+//! | Trace line history and merge sources | [`RaSvnSession::blame_file`], [`RaSvnSession::blame_file_with_origins`] |
+//! | Export raw repository files | [`RaSvnSession::export_to_dir`] |
+//! | Apply keywords, line endings and optional externals | [`RaSvnSession::export_with_options`], [`ExportOptions`] |
 //! | Commit in-memory changes or stream uploads | [`CommitBuilder`], [`CommitStreamBuilder`] |
 //! | Acquire or release locks | [`RaSvnSession::lock`], [`RaSvnSession::unlock`] |
 //! | Run independent requests concurrently | [`SessionPool`], [`SessionPools`] |
@@ -80,6 +82,22 @@
 //! File contents and [`PropertyList`] values are bytes. Decode them as text only
 //! when the content's encoding is known. Download methods require a `max_bytes`
 //! limit; exceeding it returns an error rather than a successful truncated result.
+//!
+//! # Copies, exports and history
+//!
+//! Pass unescaped paths to [`CommitBuilder`], including both sides of a copy.
+//! To create a branch and edit its contents in one revision, start with
+//! [`CommitBuilder::copy_dir_from_rev`]. Adding a reader to the builder returns
+//! a [`CommitStreamBuilder`] that retains the other changes.
+//!
+//! Use [`RaSvnSession::export_to_dir`] for raw snapshots. For a distribution
+//! tree, [`ExportOptions::new`] enables line ending and keyword translation.
+//! [`ExportOptions::with_externals`] also follows same-repository externals.
+//! Keep translated files separate from raw snapshots used as delta bases.
+//!
+//! [`RaSvnSession::diff_unified`] compares two paths at explicit revisions.
+//! [`RaSvnSession::blame_file_with_origins`] reports both the mainline change
+//! and the source revision for lines introduced through a merge.
 //!
 //! # Connections and concurrency
 //!
@@ -185,18 +203,19 @@ pub use textdelta::{
 /// Convenience alias for results returned by this crate.
 pub type Result<T> = std::result::Result<T, SvnError>;
 pub use options::{
-    CommitLockToken, CommitOptions, DiffOptions, GetFileOptions, ListOptions, LockManyOptions,
-    LockOptions, LockTarget, LogOptions, LogRevProps, ReplayOptions, ReplayRangeOptions,
-    StatusOptions, SwitchOptions, UnlockManyOptions, UnlockOptions, UnlockTarget, UpdateOptions,
+    CommitLockToken, CommitOptions, DiffOptions, ExportOptions, GetFileOptions, ListOptions,
+    LockManyOptions, LockOptions, LockTarget, LogOptions, LogRevProps, ReplayOptions,
+    ReplayRangeOptions, StatusOptions, SwitchOptions, UnlockManyOptions, UnlockOptions,
+    UnlockTarget, UpdateOptions,
 };
 /// Low-level wire-protocol types and helpers.
 pub mod raw {
     pub use crate::rasvn::SvnItem;
 }
 pub use types::{
-    BlameLine, Capability, ChangedPath, CommitInfo, Depth, DirEntry, DirListing, DirentField,
-    FileRev, FileRevContents, GetFileResult, InheritedProps, LocationEntry, LocationSegment,
-    LockDesc, LogEntry, MergeInfoCatalog, MergeInfoInheritance, NodeKind, PropDelta, PropertyList,
-    RepositoryInfo, ServerInfo, StatEntry,
+    BlameAttribution, BlameLine, BlameOrigin, Capability, ChangedPath, CommitInfo, Depth, DirEntry,
+    DirListing, DirentField, FileRev, FileRevContents, GetFileResult, InheritedProps,
+    LocationEntry, LocationSegment, LockDesc, LogEntry, MergeInfoCatalog, MergeInfoInheritance,
+    NodeKind, PropDelta, PropertyList, RepositoryInfo, ServerInfo, StatEntry,
 };
 pub use url::SvnUrl;

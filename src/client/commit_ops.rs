@@ -144,109 +144,20 @@ impl RaSvnSession {
                 "commit editor commands may only close or abort at the end".into(),
             ));
         }
-        if commands
-            .iter()
-            .any(|c| matches!(c, EditorCommand::AbortEdit))
-        {
-            return Err(SvnError::Protocol(
-                "commit does not support user-supplied abort-edit".into(),
-            ));
-        }
-
-        self.ensure_connected().await?;
-        let result = async {
-            let ra_client = self.client.ra_client.clone();
-            let conn = self.conn_mut()?;
-            let server_supports_revprops = conn.server_has_cap("commit-revprops");
-            let server_supports_ephemeral_txnprops = conn.server_has_cap("ephemeral-txnprops");
-            let has_non_log_revprops = options.rev_props.keys().any(|k| k != "svn:log");
-            if !server_supports_revprops && has_non_log_revprops {
-                return Err(SvnError::Protocol(
-                    "server does not support setting revision properties during commit".into(),
-                ));
-            }
-
-            let mut rev_props = options.rev_props.clone();
-            rev_props.insert(
-                "svn:log".to_string(),
-                options.log_message.as_bytes().to_vec(),
-            );
-            if server_supports_revprops && server_supports_ephemeral_txnprops {
-                let compat = txn_client_compat_version(&ra_client);
-                rev_props.insert(
-                    "svn:txn-client-compat-version".to_string(),
-                    compat.as_bytes().to_vec(),
-                );
-                rev_props.insert(
-                    "svn:txn-user-agent".to_string(),
-                    ra_client.as_bytes().to_vec(),
-                );
-            }
-
-            let mut lock_tokens_items = Vec::with_capacity(options.lock_tokens.len());
-            for lock_token in &options.lock_tokens {
-                let path = validate_rel_path(&lock_token.path)?;
-                lock_tokens_items.push(SvnItem::List(vec![
-                    SvnItem::String(path.as_bytes().to_vec()),
-                    SvnItem::String(lock_token.token.as_bytes().to_vec()),
-                ]));
-            }
-
-            let params = SvnItem::List(vec![
-                SvnItem::String(options.log_message.as_bytes().to_vec()),
-                SvnItem::List(lock_tokens_items),
-                SvnItem::Bool(options.keep_locks),
-                encode_proplist(&rev_props),
-            ]);
-
-            let response = conn.call("commit", params).await?;
-            let _ = response.success_params("commit")?;
-
-            const MAX_BATCH_BYTES: usize = 256 * 1024;
-            const MAX_COMMANDS_PER_BATCH: usize = 32;
-
-            let mut batch = Vec::new();
-            let mut since_poll = 0usize;
+        self.commit_drive(options, async |drive| {
             for command in commands {
-                if since_poll == 0 {
-                    check_for_edit_status(conn).await?;
-                }
-                encode_editor_command(command, &mut batch)?;
-                since_poll += 1;
-                if since_poll >= MAX_COMMANDS_PER_BATCH || batch.len() >= MAX_BATCH_BYTES {
-                    conn.write_wire_bytes(&batch).await?;
-                    batch.clear();
-                    since_poll = 0;
-                }
+                drive.send(command).await?;
             }
-            if !batch.is_empty() {
-                conn.write_wire_bytes(&batch).await?;
-            }
-
-            let response = conn.read_command_response().await?;
-            response.ensure_success("commit")?;
-
-            conn.handle_auth_request().await?;
-            let item = conn.read_item().await?;
-            parse_commit_info(&item)
-        }
-        .await;
-        if result.is_err() {
-            self.conn = None;
-        }
-        result
+            Ok(())
+        })
+        .await
     }
 
-    pub(crate) async fn commit_drive<F>(
+    pub(crate) async fn commit_drive(
         &mut self,
         options: &CommitOptions,
-        f: F,
-    ) -> Result<CommitInfo, SvnError>
-    where
-        F: for<'d> FnOnce(
-            &'d mut CommitDrive<'_>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), SvnError>> + 'd>>,
-    {
+        submit: impl AsyncFnOnce(&mut CommitDrive<'_>) -> Result<(), SvnError>,
+    ) -> Result<CommitInfo, SvnError> {
         self.ensure_connected().await?;
         let result = async {
             let ra_client = self.client.ra_client.clone();
@@ -297,10 +208,7 @@ impl RaSvnSession {
             let _ = response.success_params("commit")?;
 
             let mut drive = CommitDrive::new(conn);
-            {
-                let fut = f(&mut drive);
-                fut.await?;
-            }
+            submit(&mut drive).await?;
             drive.finish().await
         }
         .await;

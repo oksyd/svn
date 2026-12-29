@@ -319,7 +319,7 @@ impl RaSvnSession {
         };
         let patterns = patterns.map(ToOwned::to_owned);
 
-        self.with_retry("list", move |conn| {
+        self.with_stream_retry("list", move |conn| {
             let path = path.clone();
             let fields = fields.clone();
             let patterns = patterns.clone();

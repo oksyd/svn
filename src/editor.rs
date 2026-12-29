@@ -131,8 +131,8 @@ pub enum EditorEvent {
     DeleteEntry {
         /// Repository-relative path.
         path: String,
-        /// Revision number.
-        rev: u64,
+        /// Base revision of the deleted entry, if supplied by the server.
+        rev: Option<u64>,
         /// Directory token.
         dir_token: String,
     },
@@ -144,7 +144,7 @@ pub enum EditorEvent {
         parent_token: String,
         /// Child directory token.
         child_token: String,
-        /// Optional copy source `(path, rev)`.
+        /// Optional copy source `(path, rev)` relative to the repository root.
         copy_from: Option<(String, u64)>,
     },
     /// Opens an existing directory.
@@ -155,8 +155,8 @@ pub enum EditorEvent {
         parent_token: String,
         /// Child directory token.
         child_token: String,
-        /// Base revision.
-        rev: u64,
+        /// Base revision, which may be absent during replay.
+        rev: Option<u64>,
     },
     /// Changes a directory property.
     ChangeDirProp {
@@ -187,7 +187,7 @@ pub enum EditorEvent {
         dir_token: String,
         /// File token.
         file_token: String,
-        /// Optional copy source `(path, rev)`.
+        /// Optional copy source `(path, rev)` relative to the repository root.
         copy_from: Option<(String, u64)>,
     },
     /// Opens an existing file.
@@ -198,8 +198,8 @@ pub enum EditorEvent {
         dir_token: String,
         /// File token.
         file_token: String,
-        /// Base revision.
-        rev: u64,
+        /// Base revision, which may be absent during replay.
+        rev: Option<u64>,
     },
     /// Begins a text delta stream for a file.
     ApplyTextDelta {

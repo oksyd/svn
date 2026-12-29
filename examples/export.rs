@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use svn::{Depth, RaSvnClient, SvnError, SvnUrl, UpdateOptions};
+use svn::{Depth, ExportOptions, RaSvnClient, SvnError, SvnUrl};
 
 fn main() -> svn::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -51,15 +51,16 @@ async fn run() -> svn::Result<()> {
         })?,
         Err(_) => Depth::Infinity,
     };
-    let mut options = UpdateOptions::new(target, depth);
+    let mut options = ExportOptions::new(target, depth);
+    if std::env::var("SVN_EXTERNALS").as_deref() == Ok("1") {
+        options = options.with_externals();
+    }
     if let Ok(rev) = std::env::var("SVN_REV") {
         let rev: u64 = rev
             .parse()
             .map_err(|_| SvnError::Protocol(format!("invalid SVN_REV '{rev}'")))?;
         options = options.with_rev(rev);
     }
-
-    tokio::fs::create_dir_all(&dest).await?;
 
     let url = SvnUrl::parse(&url)?;
     let client = RaSvnClient::new(url, username, password)
@@ -68,7 +69,7 @@ async fn run() -> svn::Result<()> {
         .with_write_timeout(Duration::from_secs(60))
         .with_reconnect_retries(2);
 
-    client.export_to_dir(&options, &dest).await?;
+    client.export_with_options(&options, &dest).await?;
     println!("exported to {}", dest.display());
     Ok(())
 }

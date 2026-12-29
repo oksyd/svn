@@ -353,7 +353,7 @@ fn drive_editor_normalizes_paths() {
             vec![
                 EditorEvent::DeleteEntry {
                     path: "trunk/sub/file.txt".to_string(),
-                    rev: 5,
+                    rev: Some(5),
                     dir_token: "d".to_string(),
                 },
                 EditorEvent::CloseEdit,
@@ -484,6 +484,21 @@ fn drive_editor_rejects_non_list_command_params() {
         let failure_line = server_task.await.unwrap();
         assert_eq!(failure_line, encode_line(&expected_failure));
     });
+}
+
+#[test]
+fn only_directories_can_be_copied_from_the_repository_root() {
+    let args = [
+        SvnItem::String(b"branch".to_vec()),
+        SvnItem::String(b"parent".to_vec()),
+        SvnItem::String(b"child".to_vec()),
+        SvnItem::List(vec![SvnItem::String(b"/".to_vec()), SvnItem::Number(1)]),
+    ];
+    assert!(
+        matches!(decode::parse_editor_event("add-dir", &args).unwrap(),
+        EditorEvent::AddDir { copy_from: Some((path, 1)), .. } if path.is_empty())
+    );
+    assert!(decode::parse_editor_event("add-file", &args).is_err());
 }
 
 #[test]
@@ -905,4 +920,24 @@ fn drive_editor_async_sends_failure_instead_of_success_on_close_edit_handler_err
         let response_line = server_task.await.unwrap();
         assert_eq!(response_line, encode_line(&expected_failure));
     });
+}
+
+#[test]
+fn replay_accepts_an_absent_revision_and_rejects_malformed_tuples() {
+    let mut args = [
+        SvnItem::String(b"file".to_vec()),
+        SvnItem::String(b"d".to_vec()),
+        SvnItem::String(b"f".to_vec()),
+        SvnItem::List(vec![]),
+    ];
+    assert!(matches!(
+        decode::parse_editor_event("open-file", &args).unwrap(),
+        EditorEvent::OpenFile { rev: None, .. }
+    ));
+    assert!(matches!(
+        decode::parse_editor_event("open-dir", &args).unwrap(),
+        EditorEvent::OpenDir { rev: None, .. }
+    ));
+    args[3] = SvnItem::List(vec![SvnItem::Number(1), SvnItem::Number(2)]);
+    assert!(decode::parse_editor_event("open-file", &args).is_err());
 }

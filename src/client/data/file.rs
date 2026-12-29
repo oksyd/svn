@@ -152,7 +152,7 @@ impl RaSvnSession {
         let mut attempt = 0usize;
         loop {
             let mut written = 0u64;
-            let result = {
+            let result = async {
                 let conn = self.conn_mut()?;
 
                 let params = SvnItem::List(vec![
@@ -173,8 +173,7 @@ impl RaSvnSession {
                 let meta = parse_get_file_response_params(params)?;
 
                 loop {
-                    let item = conn.read_item().await?;
-                    let Some(chunk) = item.as_bytes_string() else {
+                    let SvnItem::String(chunk) = conn.read_item().await? else {
                         return Err(SvnError::Protocol("expected file chunk string".into()));
                     };
                     if chunk.is_empty() {
@@ -204,7 +203,8 @@ impl RaSvnSession {
                     inherited_props: meta.inherited_props,
                     bytes_written: written,
                 })
-            };
+            }
+            .await;
 
             match result {
                 Ok(mut result) => {
@@ -221,6 +221,7 @@ impl RaSvnSession {
                         && attempt < self.client.reconnect_retries =>
                 {
                     debug!("get-file connection lost before data; reconnecting and retrying");
+                    self.conn = None;
                     self.reconnect().await?;
                     attempt += 1;
                 }

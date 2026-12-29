@@ -29,7 +29,7 @@ Run an example with `cargo run --example <name>`.
 - `switch_events`: `switch` editor drive event counter (empty report)
 - `replay_events`: `replay` event counter
 - `replay_range_events`: `replay-range` event counter
-- `export`: export a repository subtree to a local directory
+- `export` exports a directory to `SVN_DEST` with keyword and line ending translation. Set `SVN_EXTERNALS=1` to include same-repository externals.
 - `pool`: `SessionPool` (limit concurrency + reuse sessions)
 - `session_pools`: `SessionPools` (multi-host pool map + auto-reparent)
 

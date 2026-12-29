@@ -1,11 +1,10 @@
-#[cfg(unix)]
-use super::shared::apply_executable_bit_async;
+use super::history::{CopySource, RepositoryHistory, blocking};
 use super::shared::{
-    ExportState, copy_file_no_symlink_async, create_dir_all_no_symlink_async,
-    create_empty_file_no_symlink_async, ensure_no_symlink_prefix_async,
-    file_exists_no_symlink_async, is_symlink_like, verify_checksum_async, verify_empty_checksum,
+    ExportState, create_dir_all_no_symlink_async, ensure_no_symlink_prefix_async, is_symlink_like,
+    prepare_delta,
 };
 use super::*;
+use tempfile::TempPath;
 
 /// Applies `update`/`switch`/`replay`-style editor drives to a filesystem directory
 /// using async `tokio::fs` I/O.
@@ -14,11 +13,13 @@ use super::*;
 /// methods like [`crate::RaSvnSession::update_with_async_handler`].
 ///
 /// Like [`FsEditor`], it refuses writes through symlinks (or Windows reparse
-/// points) under `root`. Historical directory copies return an error; file
-/// copies require a server checksum.
+/// points) under `root`. Supply a [snapshot](Self::with_snapshot) or a
+/// [client](Self::with_history_client) for historical copies. An unverified
+/// local file is never used as a historical base without a matching checksum.
 #[derive(Debug)]
 pub struct TokioFsEditor {
-    state: ExportState,
+    pub(super) state: ExportState,
+    history: Option<Box<RepositoryHistory>>,
     pending_files: HashMap<String, PendingFileAsync>,
 }
 
@@ -27,8 +28,38 @@ impl TokioFsEditor {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             state: ExportState::new(root),
+            history: None,
             pending_files: HashMap::new(),
         }
+    }
+
+    /// Uses an immutable, raw export of the repository root at `revision`
+    /// to resolve copy sources, including the base of file deltas.
+    ///
+    /// Register one snapshot per revision needed by the edit. The snapshot
+    /// must be trusted, outside the destination and free of symlinks. Source
+    /// paths are always relative to this root, regardless of the strip prefix.
+    #[must_use]
+    pub fn with_snapshot(mut self, revision: u64, root: impl Into<PathBuf>) -> Self {
+        self.state.snapshots.insert(revision, root.into());
+        self
+    }
+
+    /// Fetches historical copy sources on a separate connection to this
+    /// repository. The connection opens on demand and is reused. A registered
+    /// [snapshot](Self::with_snapshot) takes precedence for its revision.
+    #[must_use]
+    pub fn with_history_client(mut self, client: RaSvnClient) -> Self {
+        self.history = Some(Box::new(RepositoryHistory::new(client, None)));
+        self
+    }
+
+    pub(super) fn with_history_session(mut self, session: &RaSvnSession) -> Self {
+        self.history = Some(Box::new(RepositoryHistory::new(
+            session.client().clone(),
+            session.repos_uuid(),
+        )));
+        self
     }
 
     /// Returns the export root directory.
@@ -53,10 +84,6 @@ impl TokioFsEditor {
         allow_empty: bool,
     ) -> Result<PathBuf, SvnError> {
         self.state.repo_path_to_fs(path, allow_empty)
-    }
-
-    fn new_tmp_path(&mut self, dest: &Path, token: &str) -> PathBuf {
-        self.state.new_tmp_path(dest, token)
     }
 }
 
@@ -87,14 +114,29 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                     ..
                 } => {
                     self.state.ensure_dir_token(&parent_token)?;
-                    if copy_from.is_some() {
-                        return Err(SvnError::Protocol(
-                            "historical directory copy is unsupported by the filesystem editor"
-                                .into(),
-                        ));
-                    }
                     let dir = self.repo_path_to_fs(&path, true)?;
-                    create_dir_all_no_symlink_async(self.state.root(), &dir).await?;
+                    if let Some((source, rev)) = copy_from {
+                        let source = validate_rel_dir_path_ref(&source)?;
+                        if let Some(snapshot) = self.state.snapshots.get(rev, &source, true)? {
+                            let (root, dst) = (self.root().to_path_buf(), dir.clone());
+                            blocking(move || snapshot.copy_tree(&root, &dst)).await?;
+                        } else if let Some(history) = &mut self.history {
+                            history
+                                .copy_tree(
+                                    &source,
+                                    rev,
+                                    self.state.root().to_path_buf(),
+                                    dir.clone(),
+                                )
+                                .await?;
+                        } else {
+                            return Err(SvnError::Protocol(format!(
+                                "missing directory copy source at r{rev}"
+                            )));
+                        }
+                    } else {
+                        create_dir_all_no_symlink_async(self.state.root(), &dir).await?;
+                    }
                     self.state.open_dir(child_token, dir)?;
                     Ok(())
                 }
@@ -158,13 +200,22 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                     if let Some(parent) = file_path.parent() {
                         create_dir_all_no_symlink_async(self.state.root(), parent).await?;
                     }
-                    let copy_from = match copy_from {
-                        Some((src_path, _src_rev)) => {
-                            let src = self.repo_path_to_fs(&src_path, false)?;
-                            ensure_no_symlink_prefix_async(self.state.root(), &src).await?;
-                            Some(src)
-                        }
-                        None => None,
+                    let copy_from = if let Some((source, rev)) = copy_from {
+                        let source = crate::path::validate_rel_path_ref(&source)?;
+                        Some(
+                            if let Some(snapshot) = self.state.snapshots.get(rev, &source, false)? {
+                                let dst = file_path.clone();
+                                blocking(move || snapshot.stage_file(&dst)).await?
+                            } else if let Some(history) = &mut self.history {
+                                CopySource::Historical(
+                                    history.stage_file(&source, rev, file_path.clone()).await?.0,
+                                )
+                            } else {
+                                CopySource::Local(self.repo_path_to_fs(&source, false)?)
+                            },
+                        )
+                    } else {
+                        None
                     };
                     self.state
                         .track_file(file_token, file_path, copy_from, true)?;
@@ -188,59 +239,26 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                     file_token,
                     base_checksum,
                 } => {
-                    let dest = self.state.file_dest(&file_token)?;
-
-                    ensure_no_symlink_prefix_async(self.state.root(), &dest).await?;
-
-                    match tokio::fs::symlink_metadata(&dest).await {
-                        Ok(meta) if is_symlink_like(&meta) => {
-                            return Err(SvnError::InvalidPath(
-                                "refusing to apply textdelta to a symlink/reparse point".into(),
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err.into()),
+                    let file = self.state.file(&file_token)?;
+                    if self.pending_files.contains_key(&file_token) {
+                        return Err(SvnError::Protocol("duplicate apply-textdelta".into()));
                     }
-
-                    let base = if self.state.file_copy_source(&file_token).is_some() {
-                        None
-                    } else {
-                        match tokio::fs::File::open(&dest).await {
-                            Ok(file) => Some(file),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                            Err(err) => return Err(err.into()),
-                        }
-                    };
-                    if let Some(expected) = base_checksum.as_deref() {
-                        if self.state.file_copy_source(&file_token).is_some() {
-                            return Err(SvnError::Protocol(
-                                "textdelta requires historical copy base".into(),
-                            ));
-                        }
-                        if base.is_some() {
-                            verify_checksum_async(&dest, expected).await?;
-                        } else {
-                            verify_empty_checksum(expected)?;
-                        }
-                    }
-                    let applier = TextDeltaApplierFile::new(base).await?;
-
-                    let tmp = self.new_tmp_path(&dest, &file_token);
-                    let out = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp)
-                        .await?;
-
+                    let root = self.root().to_path_buf();
+                    let dest = file.dest.clone();
+                    let base = file.base(base_checksum.as_deref()).map(Path::to_path_buf);
+                    let (base, output) = blocking(move || {
+                        prepare_delta(&root, &dest, base.as_deref(), base_checksum.as_deref())
+                    })
+                    .await?;
+                    let applier =
+                        TextDeltaApplierFile::new(base.map(tokio::fs::File::from_std)).await?;
+                    let (out, tmp) = output.into_parts();
                     self.pending_files.insert(
                         file_token,
                         PendingFileAsync {
-                            dest,
                             tmp,
-                            out,
+                            out: tokio::fs::File::from_std(out),
                             applier: Some(applier),
-                            delta_ended: false,
                         },
                     );
                     Ok(())
@@ -266,22 +284,13 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                         .take()
                         .ok_or_else(|| SvnError::Protocol("duplicate textdelta-end".into()))?;
                     applier.finish(&mut pending.out).await?;
-                    pending.delta_ended = true;
                     Ok(())
                 }
                 EditorEvent::ChangeFileProp {
                     file_token,
                     name,
                     value,
-                } => {
-                    self.state.ensure_file_token(&file_token)?;
-                    #[cfg(unix)]
-                    if name == "svn:executable" {
-                        self.state.record_exec(&file_token, value.is_some());
-                    }
-                    let _ = (file_token, name, value);
-                    Ok(())
-                }
+                } => self.state.change_file_prop(&file_token, &name, value),
                 EditorEvent::ChangeDirProp { dir_token, .. } => {
                     self.state.ensure_dir_token(&dir_token)?;
                     Ok(())
@@ -290,90 +299,21 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                     file_token,
                     text_checksum,
                 } => {
-                    let dest = self.state.file_dest_if_known(&file_token);
-                    if self.state.file_copy_source(&file_token).is_some() && text_checksum.is_none()
-                    {
-                        return Err(SvnError::Protocol("file copy requires checksum".into()));
-                    }
-                    let pending = self.pending_files.remove(&file_token);
-
-                    if let Some(mut pending) = pending {
-                        ensure_no_symlink_prefix_async(self.state.root(), &pending.dest).await?;
-
-                        if pending.applier.is_some() || !pending.delta_ended {
+                    let file = self.state.take_file(&file_token)?;
+                    let staged = if let Some(mut pending) = self.pending_files.remove(&file_token) {
+                        if pending.applier.is_some() {
                             return Err(SvnError::Protocol(
                                 "close-file before textdelta-end".into(),
                             ));
                         }
-
                         pending.out.flush().await?;
                         drop(pending.out);
-
-                        if let Some(expected) = text_checksum.as_deref()
-                            && let Err(err) = verify_checksum_async(&pending.tmp, expected).await
-                        {
-                            let _ = tokio::fs::remove_file(&pending.tmp).await;
-                            return Err(err);
-                        }
-
-                        if file_exists_no_symlink_async(self.state.root(), &pending.dest).await? {
-                            tokio::fs::remove_file(&pending.dest).await?;
-                        }
-                        tokio::fs::rename(&pending.tmp, &pending.dest).await?;
-
-                        #[cfg(unix)]
-                        if let Some(exec) = self.state.take_exec(&file_token) {
-                            apply_executable_bit_async(&pending.dest, exec).await?;
-                        }
-                    } else if let Some(dest) = dest {
-                        let added = self.state.file_was_added(&file_token);
-                        let copy_source = self.state.file_copy_source(&file_token).cloned();
-                        if let Some(src) = copy_source.as_ref() {
-                            let expected = text_checksum.as_deref().ok_or_else(|| {
-                                SvnError::Protocol("file copy requires checksum".into())
-                            })?;
-                            ensure_no_symlink_prefix_async(self.state.root(), src).await?;
-                            verify_checksum_async(src, expected).await?;
-                        }
-                        let copied = match copy_source.as_ref() {
-                            Some(src) => {
-                                copy_file_no_symlink_async(self.state.root(), src, &dest).await?
-                            }
-                            None => false,
-                        };
-
-                        if !copied {
-                            if added && copy_source.is_none() {
-                                if let Some(expected) = text_checksum.as_deref() {
-                                    verify_empty_checksum(expected)?;
-                                }
-                                create_empty_file_no_symlink_async(self.state.root(), &dest)
-                                    .await?;
-                            } else if !file_exists_no_symlink_async(self.state.root(), &dest)
-                                .await?
-                            {
-                                return Err(SvnError::Protocol(
-                                    "close-file for missing file without textdelta".into(),
-                                ));
-                            }
-                        }
-
-                        if let Some(expected) = text_checksum.as_deref() {
-                            verify_checksum_async(&dest, expected).await?;
-                        }
-
-                        #[cfg(unix)]
-                        if let Some(exec) = self.state.take_exec(&file_token) {
-                            apply_executable_bit_async(&dest, exec).await?;
-                        }
+                        Some(pending.tmp)
                     } else {
-                        return Err(SvnError::Protocol(format!(
-                            "close-file for unknown token '{file_token}'"
-                        )));
-                    }
-
-                    self.state.clear_file(&file_token);
-                    Ok(())
+                        None
+                    };
+                    let root = self.root().to_path_buf();
+                    blocking(move || file.install(&root, staged, text_checksum.as_deref())).await
                 }
                 EditorEvent::CloseEdit => {
                     if !self.pending_files.is_empty() {
@@ -385,9 +325,7 @@ impl AsyncEditorEventHandler for TokioFsEditor {
                     Ok(())
                 }
                 EditorEvent::AbortEdit => {
-                    for (_, pending) in self.pending_files.drain() {
-                        let _ = tokio::fs::remove_file(pending.tmp).await;
-                    }
+                    self.pending_files.clear();
                     self.state.reset();
                     Ok(())
                 }
@@ -399,9 +337,7 @@ impl AsyncEditorEventHandler for TokioFsEditor {
 
 #[derive(Debug)]
 struct PendingFileAsync {
-    dest: PathBuf,
-    tmp: PathBuf,
+    tmp: TempPath,
     out: tokio::fs::File,
     applier: Option<TextDeltaApplierFile>,
-    delta_ended: bool,
 }

@@ -183,6 +183,34 @@ pub struct BlameLine {
     pub line: String,
 }
 
+/// The revision and historical path that introduced a line.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameOrigin {
+    /// Repository-relative path at this revision, without a leading slash.
+    pub path: String,
+    /// Revision number.
+    pub rev: u64,
+    /// Author from the revision properties, if available.
+    pub author: Option<String>,
+    /// Commit date from the revision properties, if available.
+    pub date: Option<String>,
+}
+
+/// A line with both its mainline and merge history.
+///
+/// Returned by [`crate::RaSvnSession::blame_file_with_origins`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameAttribution {
+    /// Line contents including the original line ending, if present.
+    pub line: String,
+    /// The change introducing this line on the requested history.
+    pub primary: BlameOrigin,
+    /// The source change if this line came from a merged revision.
+    pub merged: Option<BlameOrigin>,
+}
+
 /// A lock description as returned by `get-lock(s)` or `lock`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, PartialEq, Eq)]

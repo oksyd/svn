@@ -14,6 +14,7 @@ use flate2::write::ZlibEncoder;
 use svn::{SvnUrl, apply_textdelta_sync};
 
 const ZLIB_MIN_COMPRESS_SIZE: usize = 512;
+const DELTA_WINDOW_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 enum SvndiffVersion {
@@ -105,30 +106,30 @@ fn encode_fulltext(version: SvndiffVersion, contents: &[u8], zlib_level: u32) ->
     let mut out = Vec::new();
     out.extend_from_slice(&version.header());
 
-    let mut instructions = Vec::new();
-    if !contents.is_empty() {
-        encode_new_instruction(contents.len(), &mut instructions);
+    for window in contents.chunks(DELTA_WINDOW_SIZE) {
+        let mut instructions = Vec::new();
+        encode_new_instruction(window.len(), &mut instructions);
+
+        let (instructions_wire, newdata_wire) = match version {
+            SvndiffVersion::V0 => (instructions, window.to_vec()),
+            SvndiffVersion::V1 => (
+                encode_zlib_section(&instructions, zlib_level),
+                encode_zlib_section(window, zlib_level),
+            ),
+            SvndiffVersion::V2 => (
+                encode_lz4_section(&instructions),
+                encode_lz4_section(window),
+            ),
+        };
+
+        encode_uint(0, &mut out); // sview_offset
+        encode_uint(0, &mut out); // sview_len
+        encode_uint(window.len() as u64, &mut out); // tview_len
+        encode_uint(instructions_wire.len() as u64, &mut out); // instructions len (wire)
+        encode_uint(newdata_wire.len() as u64, &mut out); // newdata len (wire)
+        out.extend_from_slice(&instructions_wire);
+        out.extend_from_slice(&newdata_wire);
     }
-
-    let (instructions_wire, newdata_wire) = match version {
-        SvndiffVersion::V0 => (instructions, contents.to_vec()),
-        SvndiffVersion::V1 => (
-            encode_zlib_section(&instructions, zlib_level),
-            encode_zlib_section(contents, zlib_level),
-        ),
-        SvndiffVersion::V2 => (
-            encode_lz4_section(&instructions),
-            encode_lz4_section(contents),
-        ),
-    };
-
-    encode_uint(0, &mut out); // sview_offset
-    encode_uint(0, &mut out); // sview_len
-    encode_uint(contents.len() as u64, &mut out); // tview_len
-    encode_uint(instructions_wire.len() as u64, &mut out); // instructions len (wire)
-    encode_uint(newdata_wire.len() as u64, &mut out); // newdata len (wire)
-    out.extend_from_slice(&instructions_wire);
-    out.extend_from_slice(&newdata_wire);
     out
 }
 
