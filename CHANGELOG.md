@@ -1,3 +1,13 @@
+## [0.1.20] - 2026-12-29
+
+### 🚀 Features
+
+- Expand commits and exports, add tree diffs and merge-aware blame
+## [0.1.19] - 2026-12-28
+
+### ⚙️ Miscellaneous Tasks
+
+- Release svn version 0.1.19
 ## [0.1.18] - 2026-12-25
 
 ### 🐛 Bug Fixes
